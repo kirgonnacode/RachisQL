@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import date
 from ..dates import Period
 from typing import Literal
+from pglast import scan
 from .catalog import (
     Catalog,
     Dataset,
@@ -9,7 +10,15 @@ from .catalog import (
     LatestSnapshot,
     MonthlyCount,
     NumericAggregate,
+    Column,
+    SelectableAggregate,
+    ColumnDimension,
+    ColumnDimensionAggregate,
+    RankedSum,
+    ReportSeries,
+    LatestEntityDistribution,
 )
+from ..config import MAX_ROWS
 
 
 class UnsupportedQuery(ValueError):
@@ -20,6 +29,34 @@ class UnsupportedQuery(ValueError):
 class CompiledQuery:
     sql: str
     params: tuple[date | str, ...]
+
+
+def display_sql(self) -> str:
+    parts: list[str] = []
+    offset = 0
+
+    for token in scan(self.sql):
+        if token.name != "PARAM":
+            continue
+
+        number = int(self.sql[token.start + 1:token.end + 1])
+        if not 1 <= number <= len(self.params):
+            raise ValueError(f"Unknown SQL parameter: ${number}")
+
+        value = self.params[number - 1]
+        text = value.isoformat() if isinstance(value, date) else value
+        escaped = text.replace("'", "''")
+        if "\\" in escaped:
+            literal = "E'" + escaped.replace("\\", "\\\\") + "'"
+        else:
+            literal = "'" + escaped + "'"
+
+        parts.append(self.sql[offset:token.start])
+        parts.append(literal)
+        offset = token.end + 1
+
+    parts.append(self.sql[offset:])
+    return "".join(parts)
 
 
 def _ident(name: str) -> str:
@@ -62,6 +99,42 @@ def _monthly_count(dataset: Dataset, metric: MonthlyCount, period: Period) -> Co
     return CompiledQuery(sql, tuple(params))
 
 
+def _latest_entity_distribution(
+    dataset: Dataset,
+    metric: LatestEntityDistribution,
+    period: Period,
+) -> CompiledQuery:
+    event_time = _ident(dataset.time_column)
+    entity = _ident(metric.entity_column)
+    category = _ident(metric.category.column)
+
+    if period.rolling_months:
+        condition = f"{event_time} > $1::date"
+        params = (period.start,)
+    else:
+        condition = _in_period(event_time)
+        params = (period.start, period.end)
+
+    sql = f"""
+        WITH latest AS (
+            SELECT DISTINCT ON ({entity})
+                {event_time} AS event_at,
+                {category} AS category_value
+            FROM {_table(dataset)}
+            WHERE {condition} AND {entity} IS NOT NULL
+            ORDER BY {entity}, {event_time} DESC
+        )
+        SELECT
+            event_at::date AS {_ident(metric.period_label)},
+            category_value AS {_ident(metric.category.label)},
+            count(*) AS {_ident(metric.value_label)}
+        FROM latest
+        GROUP BY 1, 2
+        ORDER BY 1, 2
+    """
+    return CompiledQuery(sql.strip(), params)
+
+
 def _latest_snapshot(dataset: Dataset, metric: LatestSnapshot, period: Period) -> CompiledQuery:
     table = _table(dataset)
     time_column = _ident(dataset.time_column)
@@ -85,7 +158,8 @@ def _latest_snapshot(dataset: Dataset, metric: LatestSnapshot, period: Period) -
 
 def _numeric_aggregate(
     dataset: Dataset,
-    metric: NumericAggregate,
+    metric: NumericAggregate | SelectableAggregate,
+    measure: Column,
     dimension: DictionaryDimension,
     period: Period,
     shape: Literal["value", "dynamics"],
@@ -103,7 +177,7 @@ def _numeric_aggregate(
 
     time_column = _ident(dataset.time_column)
     dimension_column = _ident(dimension.column)
-    measure_column = _ident(metric.measure.column)
+    measure_column = _ident(measure.column)
     operation = {"sum": "SUM", "avg": "AVG"}[metric.operation]
     aggregate = f"{operation}({measure_column})"
 
@@ -114,7 +188,7 @@ def _numeric_aggregate(
 
     placeholders = [f"${i}::text" for i in range(3, 3 + len(values))]
     if len(values) == 1:
-        fields.append(f"{aggregate} AS {_ident(metric.measure.label)}")
+        fields.append(f"{aggregate} AS {_ident(measure.label)}")
     else:
         labels = [dimension.display_labels.get(value, value) for value in values]
         if len({metric.period_label, *labels}) != len(labels) + 1:
@@ -138,13 +212,62 @@ def _numeric_aggregate(
     return CompiledQuery(sql, (period.start, period.end, *values))
 
 
+def _column_dimension_aggregate(
+    dataset: Dataset,
+    metric: ColumnDimensionAggregate,
+    dimension: ColumnDimension,
+    period: Period,
+    shape: Literal["value", "dynamics"],
+    dimension_values: tuple[str, ...],
+    filter_value: str,
+) -> CompiledQuery:
+    values = tuple(dict.fromkeys(dimension_values))
+    if not values or any(value not in dimension.columns for value in values):
+        raise UnsupportedQuery("Expected known dimension values")
+
+    if shape == "value":
+        if len(values) != 1:
+            raise UnsupportedQuery("Expected one dimension value for a scalar result")
+        if (period.start.year, period.start.month) != (period.end.year, period.end.month):
+            raise UnsupportedQuery("Expected one month for a scalar result")
+
+    time_column = _ident(dataset.time_column)
+    operation = {"sum": "SUM", "avg": "AVG"}[metric.operation]
+
+    fields = []
+    if shape == "dynamics":
+        fields.append(
+            f"date_trunc('month', {time_column})::date AS {_ident(metric.period_label)}"
+        )
+
+    for value in values:
+        item = dimension.columns[value]
+        label = metric.value_label if len(values) == 1 else item.label
+        fields.append(f"{operation}({_ident(item.column)}) AS {_ident(label)}")
+
+    sql = (
+        f"SELECT {', '.join(fields)}\n"
+        f"FROM {_table(dataset)}\n"
+        f"WHERE {_in_period(time_column)}\n"
+        f"  AND {_ident(metric.filter_column)} = $3::text"
+    )
+    if shape == "dynamics":
+        sql += "\nGROUP BY 1\nORDER BY 1"
+
+    return CompiledQuery(sql, (period.start, period.end, filter_value))
+
+
 def compile_metric(
     catalog: Catalog,
     metric_id: str,
     period: Period,
     *,
-    shape: Literal["value", "dynamics"] | None = None,
+    shape: Literal["value", "dynamics", "ranking", "report_series", "latest_report"] | None = None,
     dimension_values: tuple[str, ...] = (),
+    measure_key: str | None = None,
+    filter_value: str | None = None,
+    top_n: int | None = None,
+    series_keys: tuple[str, ...] = (),    
 ) -> CompiledQuery:
     if period.as_of or period.start > period.end:
         raise UnsupportedQuery("Expected a calendar interval")
@@ -154,12 +277,115 @@ def compile_metric(
         raise UnsupportedQuery(f"Unknown metric: {metric_id!r}")
 
     dataset = catalog.datasets[metric.dataset]
-    if isinstance(metric, NumericAggregate):
+
+    if isinstance(metric, LatestEntityDistribution):
+        if (
+            shape != "dynamics"
+            or dimension_values
+            or measure_key is not None
+            or filter_value is not None
+            or top_n is not None
+            or series_keys
+        ):
+            raise UnsupportedQuery("Expected a distribution by report date and category")
+        return _latest_entity_distribution(dataset, metric, period)
+
+    if isinstance(metric, ReportSeries):
+        if shape not in ("report_series", "latest_report"):
+            raise UnsupportedQuery("Expected a report series shape")
+        if top_n is not None or dimension_values or measure_key is not None or filter_value is not None:
+            raise UnsupportedQuery("Unexpected arguments for a report series")
+        if not series_keys or len(set(series_keys)) != len(series_keys):
+            raise UnsupportedQuery("Expected distinct series keys")
+        if any(key not in metric.series for key in series_keys):
+            raise UnsupportedQuery("Unknown report series")
+
+        time_column = _ident(dataset.time_column)
+        fields = [f"{time_column}::date AS {_ident(metric.period_label)}"]
+        params = [period.start, period.end]
+
+        for key in series_keys:
+            item = metric.series[key]
+            aggregate = f"SUM({_ident(item.column)})"
+            conditions = []
+            for column, value in item.filters.items():
+                params.append(value)
+                conditions.append(f"{_ident(column)} = ${len(params)}::text")
+            if conditions:
+                aggregate += f" FILTER (WHERE {' AND '.join(conditions)})"
+            fields.append(f"{aggregate} AS {_ident(item.label)}")
+
+        order = "DESC LIMIT 1" if shape == "latest_report" else "ASC"
+        sql = (
+            f"SELECT {', '.join(fields)}\n"
+            f"FROM {_table(dataset)}\n"
+            f"WHERE {_in_period(time_column)}\n"
+            f"GROUP BY 1\n"
+            f"ORDER BY 1 {order}"
+        )
+        return CompiledQuery(sql, tuple(params))
+
+    if series_keys or shape in ("report_series", "latest_report"):
+        raise UnsupportedQuery("This metric does not produce report series")    
+    if isinstance(metric, RankedSum):
+        if shape != "ranking" or type(top_n) is not int or not 1 <= top_n <= MAX_ROWS:
+            raise UnsupportedQuery("Expected a ranking with a valid row count")
+        if dimension_values or measure_key is not None or filter_value is not None:
+            raise UnsupportedQuery("This ranking does not accept additional filters")
+
+        group = _ident(metric.group.column)
+        measure = _ident(metric.measure.column)
+        time_column = _ident(dataset.time_column)
+        sql = (
+            f"SELECT {group} AS {_ident(metric.group.label)}, "
+            f"SUM({measure}) AS {_ident(metric.measure.label)}\n"
+            f"FROM {_table(dataset)}\n"
+            f"WHERE {_in_period(time_column)}\n"
+            f"GROUP BY 1\n"
+            f"ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS LAST\n"
+            f"LIMIT {top_n}"
+        )
+        return CompiledQuery(sql, (period.start, period.end))
+
+    if top_n is not None or shape == "ranking":
+        raise UnsupportedQuery("This metric does not produce a ranking")    
+    if measure_key is not None and not isinstance(metric, SelectableAggregate):
+        raise UnsupportedQuery("This metric does not accept a measure key")
+
+    if isinstance(metric, ColumnDimensionAggregate):
+        if shape not in ("value", "dynamics"):
+            raise UnsupportedQuery("Expected a result shape")
+        if not isinstance(filter_value, str) or not filter_value.strip():
+            raise UnsupportedQuery("Expected an exact filter value")
+
+        return _column_dimension_aggregate(
+            dataset,
+            metric,
+            catalog.column_dimensions[metric.dimension],
+            period,
+            shape,
+            dimension_values,
+            filter_value,
+        )
+
+    if filter_value is not None:
+        raise UnsupportedQuery("This metric does not accept an exact filter value")    
+
+    if isinstance(metric, (NumericAggregate, SelectableAggregate)):
         if shape not in ("value", "dynamics"):
             raise UnsupportedQuery("Expected a result shape for a numeric aggregate")
+
+        if isinstance(metric, SelectableAggregate):
+            if measure_key is None or measure_key not in metric.measures:
+                raise UnsupportedQuery(f"Unknown measure for {metric.id}: {measure_key!r}")
+            measure = metric.measures[measure_key]
+        else:
+            measure = metric.measure
+
         return _numeric_aggregate(
             dataset,
             metric,
+            measure,
             catalog.dimensions[metric.dimension],
             period,
             shape,

@@ -40,9 +40,19 @@ class Column(Spec):
     label: Text
 
 
+class MeasureOption(Column):
+    description: Text | None = None    
+
+
 class DictionaryDimension(Column):
     dictionary: Text
     display_labels: dict[Text, Text] = Field(default_factory=dict)
+
+
+class ColumnDimension(Spec):
+    label: Text
+    dictionary: Text
+    columns: dict[Text, Column] = Field(min_length=1)    
     
 
 class MetricBase(Spec):
@@ -73,8 +83,46 @@ class NumericAggregate(MetricBase):
     dimension: Key
 
 
+class SelectableAggregate(MetricBase):
+    calculation: Literal["selectable_aggregate"]
+    operation: Literal["sum", "avg"]
+    dimension: Key
+    measures: dict[Key, MeasureOption] = Field(min_length=1)
+
+
+class ColumnDimensionAggregate(MetricBase):
+    calculation: Literal["column_dimension_aggregate"]
+    operation: Literal["sum", "avg"]
+    dimension: Key
+    filter_column: Text
+    filter_label: Text
+    value_label: Text
+
+
+class RankedSum(MetricBase):
+    calculation: Literal["ranked_sum"]
+    group: Column
+    measure: Column
+
+
+class ReportSeriesColumn(Column):
+    filters: dict[Text, str] = Field(default_factory=dict)
+
+
+class ReportSeries(MetricBase):
+    calculation: Literal["report_series"]
+    series: dict[Key, ReportSeriesColumn] = Field(min_length=1)
+
+
+class LatestEntityDistribution(MetricBase):
+    calculation: Literal["latest_entity_distribution"]
+    entity_column: Text
+    category: Column
+    value_label: Text
+
+
 Metric = Annotated[
-    MonthlyCount | LatestSnapshot | NumericAggregate,
+    MonthlyCount | LatestSnapshot | NumericAggregate | SelectableAggregate | ColumnDimensionAggregate | RankedSum | ReportSeries | LatestEntityDistribution, 
     Field(discriminator="calculation"),
 ]
 
@@ -82,7 +130,8 @@ Metric = Annotated[
 class Catalog(Spec):
     module: Text
     datasets: dict[Key, Dataset]
-    dimensions: dict[Key, DictionaryDimension] = Field(default_factory=dict)    
+    dimensions: dict[Key, DictionaryDimension] = Field(default_factory=dict)
+    column_dimensions: dict[Key, ColumnDimension] = Field(default_factory=dict)     
     metrics: list[Metric] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -98,10 +147,46 @@ class Catalog(Spec):
             if isinstance(metric, MonthlyCount):
                 labels.extend(item.label for item in metric.group_by)
                 labels.append(metric.value_label)
-            elif isinstance(metric, NumericAggregate):
+            elif isinstance(metric, (NumericAggregate, SelectableAggregate)):
                 if metric.dimension not in self.dimensions:
                     raise ValueError(f"{metric.id}: unknown dimension {metric.dimension}")
-                labels.extend([self.dimensions[metric.dimension].label, metric.measure.label])                
+
+                labels.append(self.dimensions[metric.dimension].label)
+                measures = (
+                    [metric.measure]
+                    if isinstance(metric, NumericAggregate)
+                    else metric.measures.values()
+                )
+                for measure in measures:
+                    if (
+                        measure.label in labels
+                        or len(measure.label.encode("utf-8")) > 63
+                        or "\x00" in measure.label
+                    ):
+                        raise ValueError(f"{metric.id}: invalid measure label {measure.label!r}")
+            elif isinstance(metric, ColumnDimensionAggregate):
+                if metric.dimension not in self.column_dimensions:
+                    raise ValueError(f"{metric.id}: unknown column dimension {metric.dimension}")
+
+                dimension = self.column_dimensions[metric.dimension]
+                output_labels = [item.label for item in dimension.columns.values()]
+                if metric.period_label in output_labels or len(output_labels) != len(set(output_labels)):
+                    raise ValueError(f"{metric.id}: duplicate series label")
+
+                physical = [item.column for item in dimension.columns.values()]
+                if len(physical) != len(set(physical)):
+                    raise ValueError(f"{metric.id}: duplicate dimension column")
+
+                labels.append(metric.value_label)
+                for label in output_labels:
+                    if len(label.encode("utf-8")) > 63 or "\x00" in label:
+                        raise ValueError(f"{metric.id}: invalid series label {label!r}") 
+            elif isinstance(metric, RankedSum):
+                labels = [metric.group.label, metric.measure.label]    
+            elif isinstance(metric, ReportSeries):
+                labels.extend(item.label for item in metric.series.values())
+            elif isinstance(metric, LatestEntityDistribution):
+                labels.extend([metric.category.label, metric.value_label])
             else:
                 labels.extend(item.label for item in metric.columns)
             if len(labels) != len(set(labels)):

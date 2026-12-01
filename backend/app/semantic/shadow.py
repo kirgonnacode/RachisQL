@@ -2,12 +2,12 @@ import asyncio
 import json
 from datetime import date
 from pathlib import Path
-from ..config import SEMANTIC_MODE, WREN_PROJECT_DIR
+from ..config import SEMANTIC_MODE, WREN_PROJECT_DIR, MAX_ROWS
 from ..db import run_internal_query
 from ..logging_config import logger
-from .catalog import Catalog, CatalogError, MonthlyCount, NumericAggregate, load_catalogs
-from .compiler import compile_metric
-from .planner import plan_metric
+from .catalog import Catalog, CatalogError, MonthlyCount, NumericAggregate, load_catalogs, SelectableAggregate, ColumnDimensionAggregate, RankedSum, ReportSeries, LatestEntityDistribution
+from .compiler import compile_metric, CompiledQuery
+from .planner import plan_metric, MetricPlan
 
 
 _SHADOW_LOG = Path("/var/log/RachisQL/shadow.jsonl")
@@ -16,7 +16,7 @@ _SHADOW_LOG = Path("/var/log/RachisQL/shadow.jsonl")
 async def load_shadow_catalogs() -> dict[str, Catalog]:
     if SEMANTIC_MODE == "off":
         return {}
-    if SEMANTIC_MODE != "shadow":
+    if SEMANTIC_MODE not in {"shadow", "primary"}:
         logger.warning("Unknown SEMANTIC_MODE=%r", SEMANTIC_MODE)
         return {}
 
@@ -53,6 +53,21 @@ async def load_shadow_catalogs() -> dict[str, Catalog]:
                 elif isinstance(metric, NumericAggregate):
                     required.add(metric.measure.column)
                     required.add(catalog.dimensions[metric.dimension].column)
+                elif isinstance(metric, SelectableAggregate):
+                    required.add(catalog.dimensions[metric.dimension].column)
+                    required.update(item.column for item in metric.measures.values())
+                elif isinstance(metric, ColumnDimensionAggregate):
+                    dimension = catalog.column_dimensions[metric.dimension]
+                    required.add(metric.filter_column)
+                    required.update(item.column for item in dimension.columns.values())
+                elif isinstance(metric, RankedSum):
+                    required.update((metric.group.column, metric.measure.column))  
+                elif isinstance(metric, ReportSeries):
+                    for item in metric.series.values():
+                        required.add(item.column)
+                        required.update(item.filters)
+                elif isinstance(metric, LatestEntityDistribution):
+                    required.update((metric.entity_column, metric.category.column))                        
                 else:
                     required.update(item.column for item in metric.columns)
                 missing = required - available
@@ -63,8 +78,37 @@ async def load_shadow_catalogs() -> dict[str, Catalog]:
         if valid:
             active[module] = catalog.model_copy(update={"metrics": valid})
 
-    logger.info("Shadow catalogs active: %s", {name: len(c.metrics) for name, c in active.items()})
+    logger.info("Metric catalogs active: %s", {name: len(c.metrics) for name, c in active.items()})
     return active
+
+
+async def execute_metric(
+    catalog: Catalog,
+    question: str,
+    today: date,
+) -> tuple[MetricPlan, CompiledQuery, list[dict]] | None:
+    plan = await plan_metric(question, catalog, today=today)
+    if plan is None:
+        return None
+
+    query = compile_metric(
+        catalog,
+        plan.metric_id,
+        plan.period,
+        shape=plan.shape,
+        dimension_values=plan.dimension_values,
+        measure_key=plan.measure_key,
+        filter_value=plan.filter_value,
+        top_n=plan.top_n,
+        series_keys=plan.series_keys,        
+    )
+    if plan.top_n is None and plan.shape != "latest_report":
+        query = CompiledQuery(
+            sql=f"{query.sql}\nLIMIT {int(MAX_ROWS)}",
+            params=query.params,
+        )
+    rows = await run_internal_query(query.sql, *query.params)
+    return plan, query, rows
 
 
 def _append_record(record: dict) -> None:
@@ -81,22 +125,18 @@ async def run_shadow(
 ) -> None:
     record = {"query_id": query_id, "module": catalog.module, "question": question}
     try:
-        plan = await plan_metric(question, catalog, today=today)
-        if plan is None:
+        result = await execute_metric(catalog, question, today)
+        if result is None:
             record["status"] = "unsupported"
         else:
-            query = compile_metric(
-                catalog,
-                plan.metric_id,
-                plan.period,
-                shape=plan.shape,
-                dimension_values=plan.dimension_values,
-            )
-            rows = await run_internal_query(query.sql, *query.params)
+            plan, query, rows = result
             record.update(
                 status="ok",
                 metric=plan.metric_id,
+                measure_key=plan.measure_key,
                 shape=plan.shape,
+                top_n=plan.top_n,
+                series_keys=plan.series_keys,                
                 sql=query.sql,
                 params=query.params,
                 row_count=len(rows),

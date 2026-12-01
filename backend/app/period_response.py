@@ -40,6 +40,15 @@ def _axis_unit(node, alias, model, axis, kind, label):
 
 def _literal(node, unit, requested):
     node = node.unnest()
+    if unit == "day" and isinstance(node, exp.Add):
+        increment = node.expression.unnest()
+        if (
+            isinstance(increment, exp.Literal)
+            and not increment.is_string
+            and increment.this == "1"
+        ):
+            base = _literal(node.this, unit, requested)
+            return None if base is None else base + 1    
     if isinstance(node, exp.Cast) and node.to.sql() == "DATE":
         node = node.this
     if isinstance(node, exp.CurrentDate) and requested.as_of and unit == "day":

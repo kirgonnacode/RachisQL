@@ -1,4 +1,4 @@
-# --- RachisQL Версия: 0.8.9 ---
+# --- RachisQL Версия: 0.9.0 ---
 
 
 
@@ -13,7 +13,7 @@ from .chart_builder import add_period_caption, build_chart_option
 from .dates import parse_period
 from .period_response import describe_period
 from .chart_client import ChartRenderError, render_png
-from .config import CHART_TIMEZONE_OFFSET_HOURS, MAX_ROWS, SQL_MAX_ATTEMPTS
+from .config import CHART_TIMEZONE_OFFSET_HOURS, MAX_ROWS, SQL_MAX_ATTEMPTS, SEMANTIC_MODE
 from .db import check_db_connection, close_pool, init_pool
 from .llm_client import generate_sql, warm_up_ollama
 from .logging_config import logger
@@ -26,7 +26,7 @@ import asyncio
 from .request_context import request_id
 from .tracing import trace_request
 import re
-from .semantic.shadow import load_shadow_catalogs, run_shadow
+from .semantic.shadow import execute_metric, load_shadow_catalogs, run_shadow
 
 _background_tasks: set[asyncio.Task] = set()
 
@@ -50,7 +50,7 @@ async def lifespan(app: FastAPI):
     await close_pool()
 
 
-app = FastAPI(title="RachisQL", version="0.8.9", lifespan=lifespan)
+app = FastAPI(title="RachisQL", version="0.9.0", lifespan=lifespan)
 
 app.middleware("http")(trace_request)
 
@@ -165,17 +165,43 @@ async def _generate_and_execute_sql(
             detail=_error("Не удалось загрузить схему данных. Попробуйте позже."),
         ) from e
 
+    today = request_time.date()
+    requested = parse_period(question, today)
     catalog = app.state.shadow_catalogs.get(selected_module)
-    if background_tasks is not None and catalog is not None:
+
+    if catalog is not None and SEMANTIC_MODE == "primary":
+        try:
+            result = await execute_metric(catalog, question, today)
+        except Exception:
+            logger.exception(
+                "Ошибка расчёта по каталогу %s, переходим к генерации SQL",
+                selected_module,
+            )
+        else:
+            if result is not None:
+                plan, query, rows = result
+                sql = query.display_sql()
+                period = await describe_period(sql, requested, columns)
+                logger.info(
+                    "Ответ по каталогу: модуль=%s, метрика=%s, показатель=%s, строк=%d",
+                    selected_module, plan.metric_id, plan.measure_key, len(rows),
+                )
+                return sql, rows, period
+
+            logger.info(
+                "Каталог %s не подтвердил план, переходим к генерации SQL",
+                selected_module,
+            )
+
+    elif catalog is not None and SEMANTIC_MODE == "shadow" and background_tasks is not None:
         background_tasks.add_task(
             run_shadow,
             catalog,
             question,
-            request_time.date(),
+            today,
             request_id.get(),
         )
 
-    requested = parse_period(question, request_time.date())
     periods: dict[str, AnswerPeriod | None] = {}    
     history: list[tuple[str, str]] = []
     outcomes: dict[tuple[bool, tuple[str, ...]], tuple[str, str | None]] = {}
@@ -318,7 +344,8 @@ async def ask_image(request: AskRequest, background_tasks: BackgroundTasks, cons
     )
     rows, reported_period = split_reported_period(rows)
 
-    if not rows and period is not None and period.status == "outside" and period.message:
+    has_data = any(value is not None for row in rows for value in row.values())
+    if not has_data and period is not None and period.status == "outside" and period.message:
         option = build_chart_option([{"Период": period.message}], request.question)
     else:
         option = build_chart_option(rows, request.question)
@@ -331,7 +358,7 @@ async def ask_image(request: AskRequest, background_tasks: BackgroundTasks, cons
             ),
         )
     
-    if rows and period is not None and period.message:
+    if has_data and period is not None and period.message:
         add_period_caption(option, period.message)
     elif rows and reported_period:
         add_period_caption(option, f"Период ответа: {reported_period}")

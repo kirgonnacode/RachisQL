@@ -50,6 +50,7 @@ class Period:
     start: date
     end: date
     as_of: bool = False
+    rolling_months: bool = False
 
     def prompt_hint(self) -> str:
         if self.as_of:
@@ -90,7 +91,11 @@ def _bounds(kind: str, fields: dict, today: date) -> Period:
         if count < 1:
             raise ValueError("Период должен быть положительным")
         y, m = divmod(today.year * 12 + today.month - 1 - count, 12)
-        return Period(date(y, m + 1, min(today.day, monthrange(y, m + 1)[1])), today)
+        return Period(
+            date(y, m + 1, min(today.day, monthrange(y, m + 1)[1])),
+            today,
+            rolling_months=True,
+        )
     if kind == "quarter":
         first = 3 * int(fields["q"]) - 2
         last = first + 2
