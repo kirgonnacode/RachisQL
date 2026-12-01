@@ -484,6 +484,52 @@ def build_chart_option(rows: list[dict], question: str) -> dict | None:
     return option
 
 
+def build_distribution_option(
+    rows: list[dict],
+    question: str,
+    *,
+    period_label: str,
+    category_label: str,
+    value_label: str,
+) -> dict | None:
+    if not rows:
+        return None
+
+    dates = set()
+    groups = {}
+    for row in rows:
+        day = row[period_label]
+        category = row[category_label]
+        dates.add(day)
+        groups.setdefault(category, {})[day] = row[value_label]
+
+    days = sorted(dates)
+    used_names = {str(category) for category in groups if category is not None}
+    series = []
+    for category, counts in groups.items():
+        name = str(category)
+        if category is None:
+            name = "Без категории"
+            while name in used_names:
+                name += " (NULL)"
+
+        series.append({
+            "name": name,
+            "type": "line",
+            "data": [counts.get(day) for day in days],
+        })
+
+    return {
+        "title": {"text": _truncate(question, 60), "left": "center"},
+        "tooltip": {"trigger": "axis"},
+        "legend": {"type": "scroll", "bottom": 0},
+        "grid": {"top": 65, "bottom": 65, "containLabel": True},
+        "xAxis": {"type": "category", "data": [str(day) for day in days]},
+        "yAxis": {"type": "value", "minInterval": 1},
+        "series": series,
+    }
+
+
 def add_period_caption(option: dict, caption: str) -> None:
     title = option["title"]
     title["subtext"] = caption

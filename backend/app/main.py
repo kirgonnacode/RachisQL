@@ -9,7 +9,8 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Response
 from fastapi.responses import JSONResponse
 from . import category_cache, wren_client, query_cache, wren_memory
 from .auth import require_auth
-from .chart_builder import add_period_caption, build_chart_option
+from .chart_builder import add_period_caption, build_chart_option, build_distribution_option
+from .semantic.catalog import LatestEntityDistribution
 from .dates import parse_period
 from .period_response import describe_period
 from .chart_client import ChartRenderError, render_png
@@ -139,17 +140,17 @@ def _finish_attempt(
     sql: str,
     error_detail: str | None,
     period: AnswerPeriod | None,
-) -> tuple[str, list[dict], AnswerPeriod | None]:
+) -> tuple[str, list[dict], AnswerPeriod | None, LatestEntityDistribution | None]:
     if error_detail is not None:
         raise HTTPException(422, detail=_error(error_detail, generated_sql=sql))
-    return sql, [], period
+    return sql, [], period, None
 
 
 async def _generate_and_execute_sql(
     question: str,
     *,
     background_tasks: BackgroundTasks | None = None,
-) -> tuple[str, list[dict], AnswerPeriod | None]:
+) -> tuple[str, list[dict], AnswerPeriod | None, LatestEntityDistribution | None]:
     project_tz = timezone(timedelta(hours=CHART_TIMEZONE_OFFSET_HOURS))
     request_time = datetime.now(project_tz)
 
@@ -186,7 +187,15 @@ async def _generate_and_execute_sql(
                     "Ответ по каталогу: модуль=%s, метрика=%s, показатель=%s, строк=%d",
                     selected_module, plan.metric_id, plan.measure_key, len(rows),
                 )
-                return sql, rows, period
+                distribution = next(
+                    (
+                        metric for metric in catalog.metrics
+                        if metric.id == plan.metric_id
+                        and isinstance(metric, LatestEntityDistribution)
+                    ),
+                    None,
+                )
+                return sql, rows, period, distribution
 
             logger.info(
                 "Каталог %s не подтвердил план, переходим к генерации SQL",
@@ -274,7 +283,7 @@ async def _generate_and_execute_sql(
                             "SQL успешно исправлен с попытки %d/%d",
                             attempt, SQL_MAX_ATTEMPTS,
                         )
-                    return sql, rows, period
+                    return sql, rows, period, None
 
         if error is None:
             logger.warning("Попытка %d: запрос выполнился, но вернул 0 строк", attempt)
@@ -300,7 +309,7 @@ async def _generate_and_execute_sql(
 async def ask(request: AskRequest, background_tasks: BackgroundTasks, consumer: str = Depends(authenticated_consumer)):
     logger.info("Новый вопрос от '%s': %s", consumer, request.question)
 
-    safe_sql, rows, period = await _generate_and_execute_sql(
+    safe_sql, rows, period, _ = await _generate_and_execute_sql(
         request.question,
         background_tasks=background_tasks,
     )
@@ -338,7 +347,7 @@ async def ask(request: AskRequest, background_tasks: BackgroundTasks, consumer: 
 async def ask_image(request: AskRequest, background_tasks: BackgroundTasks, consumer: str = Depends(authenticated_consumer)):
     logger.info("Новый запрос графика от '%s': %s", consumer, request.question)
 
-    safe_sql, rows, period = await _generate_and_execute_sql(
+    safe_sql, rows, period, distribution = await _generate_and_execute_sql(
         request.question,
         background_tasks=background_tasks,
     )
@@ -347,6 +356,14 @@ async def ask_image(request: AskRequest, background_tasks: BackgroundTasks, cons
     has_data = any(value is not None for row in rows for value in row.values())
     if not has_data and period is not None and period.status == "outside" and period.message:
         option = build_chart_option([{"Период": period.message}], request.question)
+    elif distribution is not None:
+        option = build_distribution_option(
+            rows,
+            request.question,
+            period_label=distribution.period_label,
+            category_label=distribution.category.label,
+            value_label=distribution.value_label,
+        )
     else:
         option = build_chart_option(rows, request.question)
     if option is None:

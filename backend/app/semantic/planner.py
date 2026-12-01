@@ -32,9 +32,11 @@ latest_snapshot_per_month возвращает колонки всех стро�
 каждого месяца. Запрос распределения за год подходит, если именно такой
 помесячный результат предусмотрен описанием выбранной метрики.
 
-Верни JSON с полями metric_id и shape. value означает результат за один
-месяц, dynamics — ряд по месяцам. Единый итог за несколько месяцев,
-новый фильтр, иной показатель или другая группировка требуют другого расчёта.
+Верни JSON с полями metric_id и shape. Для числового агрегата value означает
+одно значение за один месяц. Для dynamics используй детализацию выбранной
+метрики. У latest_entity_distribution это отчётные даты: на каждую дату
+возвращается число сущностей отдельно по каждой категории. Если пользователь
+просит группировку или фильтр, которых метрика не поддерживает, верни unsupported.
 Если ни одна метрика полностью не подходит или выбор неоднозначен,
 верни {"metric_id": null, "shape": "unsupported"}.
 """.strip()
@@ -58,10 +60,12 @@ _NUMERIC_RULES = """
 def _metric_card(metric: Metric, catalog: Catalog) -> dict:
     card = metric.model_dump(include={"id", "name", "description", "synonyms", "calculation"})
     if isinstance(metric, MonthlyCount):
+        card["granularity"] = "По календарным месяцам"
         card["filters"] = metric.filters
         card["group_by"] = [item.label for item in metric.group_by]
         card["output"] = [metric.period_label, *card["group_by"], metric.value_label]
     elif isinstance(metric, (NumericAggregate, SelectableAggregate)):
+        card["granularity"] = "Для dynamics — по календарным месяцам"
         card["operation"] = metric.operation
         card["dimension"] = catalog.dimensions[metric.dimension].label
         if isinstance(metric, SelectableAggregate):
@@ -72,6 +76,7 @@ def _metric_card(metric: Metric, catalog: Catalog) -> dict:
         else:
             card["measure"] = metric.measure.label
     elif isinstance(metric, ColumnDimensionAggregate):
+        card["granularity"] = "Для dynamics — по календарным месяцам"
         dimension = catalog.column_dimensions[metric.dimension]
         card["operation"] = metric.operation
         card["measure"] = metric.value_label
@@ -90,6 +95,7 @@ def _metric_card(metric: Metric, catalog: Catalog) -> dict:
         }
     elif isinstance(metric, LatestEntityDistribution):
         card["shape"] = "dynamics"
+        card["granularity"] = "По фактическим отчётным датам, отдельно по каждой категории"
         card["operation"] = (
             "Для каждой сущности выбрать последнюю запись за период. "
             "Посчитать сущности по отчётной дате и категории последней записи."
@@ -309,8 +315,6 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
     if shape == "unsupported":
         raise ValueError("Unsupported decision must have a null metric id")    
     if metric_id not in metric_ids or shape not in schema["properties"]["shape"]["enum"]:
-        raise ValueError("Invalid metric id or shape")    
-    if metric_id not in metric_ids or shape not in ("value", "dynamics", "ranking"):
         raise ValueError("Invalid metric id or shape")
     if shape == "value" and (period.start.year, period.start.month) != (period.end.year, period.end.month):
         return None

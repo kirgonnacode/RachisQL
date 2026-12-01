@@ -31,32 +31,32 @@ class CompiledQuery:
     params: tuple[date | str, ...]
 
 
-def display_sql(self) -> str:
-    parts: list[str] = []
-    offset = 0
+    def display_sql(self) -> str:
+        parts: list[str] = []
+        offset = 0
 
-    for token in scan(self.sql):
-        if token.name != "PARAM":
-            continue
+        for token in scan(self.sql):
+            if token.name != "PARAM":
+                continue
 
-        number = int(self.sql[token.start + 1:token.end + 1])
-        if not 1 <= number <= len(self.params):
-            raise ValueError(f"Unknown SQL parameter: ${number}")
+            number = int(self.sql[token.start + 1:token.end + 1])
+            if not 1 <= number <= len(self.params):
+                raise ValueError(f"Unknown SQL parameter: ${number}")
 
-        value = self.params[number - 1]
-        text = value.isoformat() if isinstance(value, date) else value
-        escaped = text.replace("'", "''")
-        if "\\" in escaped:
-            literal = "E'" + escaped.replace("\\", "\\\\") + "'"
-        else:
-            literal = "'" + escaped + "'"
+            value = self.params[number - 1]
+            text = value.isoformat() if isinstance(value, date) else value
+            escaped = text.replace("'", "''")
+            if "\\" in escaped:
+                literal = "E'" + escaped.replace("\\", "\\\\") + "'"
+            else:
+                literal = "'" + escaped + "'"
 
-        parts.append(self.sql[offset:token.start])
-        parts.append(literal)
-        offset = token.end + 1
+            parts.append(self.sql[offset:token.start])
+            parts.append(literal)
+            offset = token.end + 1
 
-    parts.append(self.sql[offset:])
-    return "".join(parts)
+        parts.append(self.sql[offset:])
+        return "".join(parts)
 
 
 def _ident(name: str) -> str:
