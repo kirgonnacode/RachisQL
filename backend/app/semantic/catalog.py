@@ -32,7 +32,7 @@ class Spec(BaseModel):
 class Dataset(Spec):
     schema_name: Text = Field(alias="schema")
     table: Text
-    time_column: Text
+    time_column: Text | None = None
 
 
 class Column(Spec):
@@ -55,13 +55,22 @@ class ColumnDimension(Spec):
     columns: dict[Text, Column] = Field(min_length=1)    
     
 
-class MetricBase(Spec):
+class MetricSpec(Spec):
     id: Key
     name: Text
     dataset: Key
     description: Text
     synonyms: list[Text] = Field(default_factory=list)
+
+
+class MetricBase(MetricSpec):
     period_label: Text
+
+
+class CurrentCategoryValues(MetricSpec):
+    calculation: Literal["current_category_values"]
+    category: Column
+    value: Column
 
 
 class MonthlyCount(MetricBase):
@@ -114,6 +123,25 @@ class ReportSeries(MetricBase):
     series: dict[Key, ReportSeriesColumn] = Field(min_length=1)
 
 
+class LabeledPeriodSeries(MetricBase):
+    calculation: Literal["labeled_period_series"]
+    axis_column: Text
+    axes: dict[Literal["week", "month", "year"], Text] = Field(min_length=1)
+    dimensions: list[Column] = Field(default_factory=list)
+    series: dict[Key, Column] = Field(min_length=1)
+    point_operation: Literal["direct", "sum", "single_non_null"]
+
+
+class LatestSnapshotShares(MetricBase):
+    calculation: Literal["latest_snapshot_shares"]
+    columns: list[Column] = Field(min_length=2)
+
+
+class PeriodEndSnapshot(MetricBase):
+    calculation: Literal["period_end_snapshot"]
+    series: dict[Key, Column] = Field(min_length=1)    
+
+
 class LatestEntityDistribution(MetricBase):
     calculation: Literal["latest_entity_distribution"]
     entity_column: Text
@@ -122,7 +150,7 @@ class LatestEntityDistribution(MetricBase):
 
 
 Metric = Annotated[
-    MonthlyCount | LatestSnapshot | NumericAggregate | SelectableAggregate | ColumnDimensionAggregate | RankedSum | ReportSeries | LatestEntityDistribution, 
+    MonthlyCount | LatestSnapshot | NumericAggregate | SelectableAggregate | ColumnDimensionAggregate | RankedSum | ReportSeries | LatestSnapshotShares | PeriodEndSnapshot | LabeledPeriodSeries | CurrentCategoryValues | LatestEntityDistribution, 
     Field(discriminator="calculation"),
 ]
 
@@ -143,7 +171,18 @@ class Catalog(Spec):
             seen.add(metric.id)
             if metric.dataset not in self.datasets:
                 raise ValueError(f"{metric.id}: unknown dataset {metric.dataset}")
-            labels = [metric.period_label]
+            dataset = self.datasets[metric.dataset]
+            if isinstance(metric, CurrentCategoryValues):
+                if dataset.time_column is not None:
+                    raise ValueError(f"{metric.id}: expected a dataset without a time column")
+                if metric.category.column == metric.value.column:
+                    raise ValueError(f"{metric.id}: category and value use the same column")
+                labels = [metric.category.label, metric.value.label]
+            else:
+                if dataset.time_column is None:
+                    raise ValueError(f"{metric.id}: dataset requires a time column")
+                labels = [metric.period_label]
+
             if isinstance(metric, MonthlyCount):
                 labels.extend(item.label for item in metric.group_by)
                 labels.append(metric.value_label)
@@ -182,12 +221,40 @@ class Catalog(Spec):
                     if len(label.encode("utf-8")) > 63 or "\x00" in label:
                         raise ValueError(f"{metric.id}: invalid series label {label!r}") 
             elif isinstance(metric, RankedSum):
-                labels = [metric.group.label, metric.measure.label]    
+                labels = [metric.group.label, metric.measure.label]
+            elif isinstance(metric, PeriodEndSnapshot):
+                labels.extend(["Год", "Квартал"])
+                labels.extend(item.label for item in metric.series.values())
+                physical = [item.column for item in metric.series.values()]
+                if len(physical) != len(set(physical)):
+                    raise ValueError(f"{metric.id}: duplicate snapshot column")
+            elif isinstance(metric, LabeledPeriodSeries):
+                axis_values = list(metric.axes.values())
+                if len(axis_values) != len(set(axis_values)):
+                    raise ValueError(f"{metric.id}: duplicate period axis label")
+
+                dataset = self.datasets[metric.dataset]
+                physical = [
+                    dataset.time_column,
+                    metric.axis_column,
+                    *(item.column for item in metric.dimensions),
+                    *(item.column for item in metric.series.values()),
+                ]
+                if len(physical) != len(set(physical)):
+                    raise ValueError(f"{metric.id}: overlapping period or data columns")
+
+                labels.extend(item.label for item in metric.dimensions)
+                labels.extend(item.label for item in metric.series.values())                
             elif isinstance(metric, ReportSeries):
                 labels.extend(item.label for item in metric.series.values())
+            elif isinstance(metric, LatestSnapshotShares):
+                labels = [item.label for item in metric.columns]
+                physical = [item.column for item in metric.columns]
+                if len(physical) != len(set(physical)):
+                    raise ValueError(f"{metric.id}: duplicate share column")                
             elif isinstance(metric, LatestEntityDistribution):
                 labels.extend([metric.category.label, metric.value_label])
-            else:
+            elif isinstance(metric, LatestSnapshot):
                 labels.extend(item.label for item in metric.columns)
             if len(labels) != len(set(labels)):
                 raise ValueError(f"{metric.id}: duplicate output label")

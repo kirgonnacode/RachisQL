@@ -3,10 +3,24 @@ from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal
-from ..dates import Period, parse_period
+from ..dates import Period, parse_period, fits_report_grain
 from ..llm_client import generate_structured
 from ..value_resolver import resolve_dictionary_value
-from .catalog import Catalog, Metric, MonthlyCount, NumericAggregate, SelectableAggregate, ColumnDimensionAggregate, RankedSum, ReportSeries, LatestEntityDistribution
+from .catalog import (
+    Catalog,
+    ColumnDimensionAggregate,
+    LatestEntityDistribution,
+    LatestSnapshotShares,
+    Metric,
+    MonthlyCount,
+    NumericAggregate,
+    PeriodEndSnapshot,
+    RankedSum,
+    ReportSeries,
+    SelectableAggregate,
+    CurrentCategoryValues,
+    LabeledPeriodSeries,
+)
 from .measure_search import shortlist
 import re
 from ..config import MAX_ROWS
@@ -15,8 +29,11 @@ from ..config import MAX_ROWS
 @dataclass(frozen=True)
 class MetricPlan:
     metric_id: str
-    period: Period
-    shape: Literal["value", "dynamics", "ranking", "report_series", "latest_report"]
+    period: Period | None
+    shape: Literal[
+        "value", "dynamics", "ranking", "report_series", "latest_report",
+        "year_end_snapshot", "quarter_end_snapshot", "weekly_labeled_series", "monthly_labeled_series", "yearly_labeled_series",
+    ]
     dimension_values: tuple[str, ...] = ()
     measure_key: str | None = None
     filter_value: str | None = None
@@ -93,6 +110,44 @@ def _metric_card(metric: Metric, catalog: Catalog) -> dict:
             key: {"label": item.label, "filters": item.filters}
             for key, item in metric.series.items()
         }
+    elif isinstance(metric, LabeledPeriodSeries):
+        operations = {
+            "direct": "Прочитать готовые значения строки.",
+            "sum": "Сложить значения внутри одной точки по полному ключу.",
+            "single_non_null": "Взять единственное непустое значение каждого показателя внутри точки.",
+        }
+        card["operation"] = operations[metric.point_operation]
+        card["axes"] = list(metric.axes)
+        card["dimensions"] = [item.label for item in metric.dimensions]
+        card["series"] = {
+            key: item.label for key, item in metric.series.items()
+        }        
+    elif isinstance(metric, PeriodEndSnapshot):
+        card["operation"] = (
+            "Для каждого календарного года или квартала выбрать последнюю "
+            "доступную строку внутри запрошенного интервала. Вернуть фактическую "
+            "дату этой строки и значения всех выбранных показателей из неё."
+        )
+        card["series"] = {
+            key: item.label for key, item in metric.series.items()
+        }
+    elif isinstance(metric, CurrentCategoryValues):
+        card["shape"] = "value"
+        card["operation"] = (
+            "Вернуть готовое значение для каждой категории текущего состояния. "
+            "Одна строка результата соответствует одной строке источника."
+        )
+        card["category"] = metric.category.label
+        card["value"] = metric.value.label
+        card["output"] = [metric.category.label, metric.value.label]        
+    elif isinstance(metric, LatestSnapshotShares):
+        card["shape"] = "value"
+        card["operation"] = (
+            "Взять одну строку с максимальной загруженной отчётной датой. "
+            "Для каждой категории вычислить процент от суммы всех указанных категорий "
+            "и округлить до двух знаков. Вернуть одну строку со всеми долями."
+        )
+        card["output"] = [item.label for item in metric.columns]        
     elif isinstance(metric, LatestEntityDistribution):
         card["shape"] = "dynamics"
         card["granularity"] = "По фактическим отчётным датам, отдельно по каждой категории"
@@ -105,6 +160,17 @@ def _metric_card(metric: Metric, catalog: Catalog) -> dict:
     else:
         card["output"] = [metric.period_label, *(item.label for item in metric.columns)]
     return card
+
+
+def _period_fields(period: Period | None) -> dict[str, str]:
+    if period is None:
+        return {"period_scope": "Вся доступная история, без ограничения по датам"}
+    if period.latest_loaded:
+        return {"snapshot": "Текущее доступное состояние источника"}
+    return {
+        "period_start": period.start.isoformat(),
+        "period_end": period.end.isoformat(),
+    }
 
 
 async def _verify_plan(
@@ -120,7 +186,7 @@ async def _verify_plan(
         card.pop("measures")
         option = metric.measures[plan.measure_key]
         card["measure"] = option.description or option.label
-    if isinstance(metric, ReportSeries):
+    if isinstance(metric, (ReportSeries, PeriodEndSnapshot, LabeledPeriodSeries)):
         card["series"] = {
             key: card["series"][key] for key in plan.series_keys
         }
@@ -131,8 +197,7 @@ async def _verify_plan(
         "module": catalog.module,
         "metric": card,
         "shape": plan.shape,
-        "period_start": plan.period.start.isoformat(),
-        "period_end": plan.period.end.isoformat(),
+        **_period_fields(plan.period),
         "resolved_filters": resolved_filters,
     }
     if isinstance(metric, RankedSum):
@@ -174,8 +239,138 @@ async def _verify_plan(
     return decision["approved"]
 
 
+async def _plan_time_series(
+    question: str,
+    today: date,
+    catalog: Catalog,
+    metrics: list[PeriodEndSnapshot | LabeledPeriodSeries],
+    period: Period | None,
+    shapes: dict[str, str],
+) -> MetricPlan | None:
+    candidates = {metric.id: metric for metric in metrics}
+    keys = sorted({key for metric in metrics for key in metric.series})
+    scope = "all_history" if period is None else "calendar_interval"
+
+    raw = await generate_structured(
+        system=(
+            "Выбери одну метрику для запрошенной динамики. Для каждой метрики "
+            "указаны операция, форма результата и доступные серии. "
+            "У period_end_snapshot берётся последний доступный срез каждого "
+            "года или квартала. У labeled_period_series читается готовая отчётная "
+            "ось с указанными измерениями. Выбери все и только запрошенные "
+            "показатели одной метрики в порядке вопроса. Если требуется фильтр "
+            "по значению категории, дополнительная группировка или другая "
+            "операция, которую карточка не поддерживает, верни metric_id=null "
+            "и series_keys=[]. Определи временной охват исходного вопроса: "
+            "calendar_interval для любого ограничения датами, all_history для "
+            "всего доступного ряда без ограничения, unclear при неоднозначности."
+        ),
+        prompt=json.dumps(
+            {
+                "question": question,
+                "today": today.isoformat(),
+                "module": catalog.module,
+                "metrics": [
+                    {**_metric_card(metric, catalog), "shape": shapes[metric.id]}
+                    for metric in metrics
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        schema={
+            "type": "object",
+            "properties": {
+                "metric_id": {"enum": [*candidates, None]},
+                "series_keys": {"type": "array", "items": {"enum": keys}},
+                "time_scope": {
+                    "enum": ["calendar_interval", "all_history", "unclear"]
+                },
+            },
+            "required": ["metric_id", "series_keys", "time_scope"],
+            "additionalProperties": False,
+        },
+    )
+    result = json.loads(raw)
+    if not isinstance(result, dict) or result.get("time_scope") != scope:
+        return None
+
+    metric_id = result.get("metric_id")
+    if not isinstance(metric_id, str) or metric_id not in candidates:
+        return None
+
+    metric = candidates[metric_id]
+    selected = result.get("series_keys")
+    if not isinstance(selected, list) or not selected:
+        return None
+    if any(not isinstance(key, str) or key not in metric.series for key in selected):
+        return None
+    if len(selected) != len(set(selected)):
+        return None
+
+    plan = MetricPlan(
+        metric_id=metric.id,
+        period=period,
+        shape=shapes[metric_id],
+        series_keys=tuple(selected),
+    )
+    if await _verify_plan(question, today, catalog, metric, plan, {}):
+        return plan
+    return None
+
+
 async def plan_metric(question: str, catalog: Catalog, *, today: date) -> MetricPlan | None:
-    period = parse_period(question, today)
+    period = parse_period(question, today, include_latest=True)
+
+    text = question.casefold()
+    grain_patterns = {
+        "week": r"\b(?:по\s+неделям|еженедельно)\b",
+        "month": r"\b(?:по\s+месяцам|помесячно|ежемесячно)\b",
+        "quarter": r"\b(?:по\s+кварталам|поквартально|ежеквартально)\b",
+        "year": r"\b(?:по\s+годам|ежегодно)\b",
+    }
+    grains = [key for key, pattern in grain_patterns.items() if re.search(pattern, text)]
+
+    if len(grains) == 1 and (period is None or not (period.as_of or period.latest_loaded)):
+        grain = grains[0]
+        time_limit = re.search(
+            r"\b(?:19\d{2}|20\d{2}|после|до|начиная|раньше|позже|"
+            r"прошл\w*|предыдущ\w*|текущ\w*|будущ\w*)\b"
+            r"|\bза\s+последн\w*\b"
+            r"|\b(?:с|со)\s+(?:\d|январ|феврал|март|апрел|ма[йя]|июн|"
+            r"июл|август|сентябр|октябр|ноябр|декабр|весн|лет[ао]|осен|зим)",
+            text,
+        )
+        if period is not None or not time_limit:
+            labeled_shapes = {
+                "week": "weekly_labeled_series",
+                "month": "monthly_labeled_series",
+                "year": "yearly_labeled_series",
+            }
+            snapshot_shapes = {
+                "year": "year_end_snapshot",
+                "quarter": "quarter_end_snapshot",
+            }
+            time_metrics = []
+            shapes = {}
+            for metric in catalog.metrics:
+                if isinstance(metric, LabeledPeriodSeries):
+                    if grain not in metric.axes or not fits_report_grain(period, grain):
+                        continue
+                    shape = labeled_shapes[grain]
+                elif isinstance(metric, PeriodEndSnapshot) and grain in snapshot_shapes:
+                    shape = snapshot_shapes[grain]
+                else:
+                    continue
+                time_metrics.append(metric)
+                shapes[metric.id] = shape
+
+            if time_metrics:
+                plan = await _plan_time_series(
+                    question, today, catalog, time_metrics, period, shapes
+                )
+                if plan is not None:
+                    return plan
+
     if period is None or period.as_of:
         return None
     full_months = (
@@ -188,7 +383,15 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
     allowed_measures: dict[str, dict[str, str]] = {}
 
     for metric in catalog.metrics:
-        if not full_months and not isinstance(metric, (ReportSeries, LatestEntityDistribution)):
+        if isinstance(metric, (PeriodEndSnapshot, LabeledPeriodSeries)):
+            continue      
+        if isinstance(metric, (LatestSnapshotShares, CurrentCategoryValues)) != period.latest_loaded:
+            continue
+        if (
+            not period.latest_loaded
+            and not full_months
+            and not isinstance(metric, (ReportSeries, LatestEntityDistribution))
+        ):
             continue
         card = _metric_card(metric, catalog)
         if isinstance(metric, SelectableAggregate):
@@ -219,6 +422,17 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
         for metric in candidates.values()
     )
     system = _SYSTEM
+    if period.latest_loaded:
+        system += (
+            "\nДля latest_snapshot_shares выбирай shape=value, если нужны доли "
+            "всех перечисленных категорий на последнем загруженном срезе. "
+            "Запрос динамики, абсолютных количеств, отдельного фильтра или "
+            "конкретной календарной даты требует другого расчёта."
+            "\nДля current_category_values выбирай shape=value, когда нужны "
+            "готовые значения по всем категориям текущего состояния. "
+            "Доли, динамика, рейтинг и запрос одной выбранной категории "
+            "требуют другого расчёта."
+        )    
     if has_numeric:
         schema["properties"]["dimension_values"] = {
             "type": "array",
@@ -292,13 +506,16 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
             "все и только запрошенные серии. Для структуры по уровням выбирай "
             "уровни без общей суммы. Для остальных типов и unsupported передавай []. "
             "Единый итог за несколько отчётных недель требует другого расчёта."
+            "\nПоле series_keys зависит от типа выбранной метрики. "
+            "Для latest_entity_distribution категории берутся из данных, "
+            "поэтому передавай series_keys=[]. Именованные серии из карточки "
+            "другой метрики сюда не переносятся."            
         )                
     prompt = json.dumps(
         {
             "module": catalog.module,
             "metrics": cards,
-            "period_start": period.start.isoformat(),
-            "period_end": period.end.isoformat(),
+            **_period_fields(period),
             "question": question,
         },
         ensure_ascii=False,
@@ -324,6 +541,8 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
         return None
 
     metric = candidates[metric_id]
+    if isinstance(metric, (LatestSnapshotShares, CurrentCategoryValues)) and shape != "value":
+        return None    
     raw_series = result.get("series_keys", [])
     if not isinstance(raw_series, list) or any(not isinstance(key, str) for key in raw_series):
         raise ValueError("Invalid report series keys")

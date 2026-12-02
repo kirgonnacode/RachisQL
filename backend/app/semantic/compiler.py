@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from datetime import date
-from ..dates import Period
+from ..dates import Period, fits_report_grain
 from typing import Literal
 from pglast import scan
 from .catalog import (
@@ -17,6 +17,10 @@ from .catalog import (
     RankedSum,
     ReportSeries,
     LatestEntityDistribution,
+    LatestSnapshotShares,
+    PeriodEndSnapshot,
+    CurrentCategoryValues,
+    LabeledPeriodSeries,
 )
 from ..config import MAX_ROWS
 
@@ -257,26 +261,258 @@ def _column_dimension_aggregate(
     return CompiledQuery(sql, (period.start, period.end, filter_value))
 
 
+def _period_end_snapshot(
+    dataset: Dataset,
+    metric: PeriodEndSnapshot,
+    period: Period | None,
+    grain: Literal["year", "quarter"],
+    series_keys: tuple[str, ...],
+) -> CompiledQuery:
+    if not series_keys or len(series_keys) != len(set(series_keys)):
+        raise UnsupportedQuery("Expected distinct snapshot series")
+    if any(key not in metric.series for key in series_keys):
+        raise UnsupportedQuery("Unknown snapshot series")
+    if period is not None and (
+        period.as_of or period.latest_loaded or period.start > period.end
+    ):
+        raise UnsupportedQuery("Expected a calendar interval for snapshot series")
+
+    time_column = _ident(dataset.time_column)
+    bucket = f"date_trunc('{grain}', {time_column})"
+    fields = [f'EXTRACT(YEAR FROM {time_column})::integer AS "Год"']
+    if grain == "quarter":
+        fields.append(f'EXTRACT(QUARTER FROM {time_column})::integer AS "Квартал"')
+    fields.append(f"{time_column} AS {_ident(metric.period_label)}")
+
+    for key in series_keys:
+        item = metric.series[key]
+        fields.append(f"{_ident(item.column)} AS {_ident(item.label)}")
+
+    condition = f"{time_column} IS NOT NULL"
+    params = ()
+    if period is not None:
+        condition = _in_period(time_column)
+        params = (period.start, period.end)
+
+    sql = (
+        f"SELECT DISTINCT ON ({bucket}) {', '.join(fields)}\n"
+        f"FROM {_table(dataset)}\n"
+        f"WHERE {condition}\n"
+        f"ORDER BY {bucket}, {time_column} DESC"
+    )
+    return CompiledQuery(sql, params)
+
+
+_LABELED_GRAINS = {
+    "weekly_labeled_series": "week",
+    "monthly_labeled_series": "month",
+    "yearly_labeled_series": "year",
+}
+
+
+def _labeled_point_date(column: str, grain: str) -> str:
+    value = f"btrim({column})"
+
+    if grain == "year":
+        return f"make_date({value}::integer, 1, 1)"
+
+    if grain == "week":
+        day = f"split_part({value}, '.', 1)::integer"
+        month = f"split_part({value}, '.', 2)::integer"
+        year = f"split_part({value}, '.', 3)::integer"
+        return f"make_date({year}, {month}, {day})"
+
+    if grain == "month":
+        months = (
+            "ARRAY['янв','фев','мар','апр','май','июн',"
+            "'июл','авг','сен','окт','ноя','дек']"
+        )
+        parts = f"regexp_split_to_array({value}, '[[:space:]]+')"
+        month = f"array_position({months}, lower(({parts})[1]))"
+        year = f"(({parts})[2])::integer"
+        return f"make_date({year}, COALESCE({month}, 0), 1)"
+
+    raise UnsupportedQuery(f"Unknown labeled period grain: {grain!r}")
+
+
+def _labeled_period_series(
+    dataset: Dataset,
+    metric: LabeledPeriodSeries,
+    period: Period | None,
+    grain: str,
+    series_keys: tuple[str, ...],
+) -> CompiledQuery:
+    axis_value = metric.axes.get(grain)
+    if axis_value is None:
+        raise UnsupportedQuery(f"Dataset has no {grain!r} report axis")
+    if not dataset.time_column:
+        raise UnsupportedQuery("Expected a text period column")
+    if not series_keys or len(series_keys) != len(set(series_keys)):
+        raise UnsupportedQuery("Expected distinct labeled series")
+    if any(key not in metric.series for key in series_keys):
+        raise UnsupportedQuery("Unknown labeled series")
+    if not fits_report_grain(period, grain):
+        raise UnsupportedQuery(f"Requested interval does not fit the {grain!r} report axis")
+
+    time_column = _ident(dataset.time_column)
+    axis_column = _ident(metric.axis_column)
+    point_date = _labeled_point_date(time_column, grain)
+
+    source_fields = [
+        f"{time_column} AS point_label",
+        f"CASE WHEN {axis_column} = $1::text THEN {point_date} END AS point_date",
+    ]
+    output_fields = [f"point_label AS {_ident(metric.period_label)}"]
+    group_keys = ["point_date", "point_label"]
+    order_keys = ["point_date"]
+
+    for i, dimension in enumerate(metric.dimensions):
+        key = f"d{i}"
+        source_fields.append(f"{_ident(dimension.column)} AS {key}")
+        output_fields.append(f"{key} AS {_ident(dimension.label)}")
+        group_keys.append(key)
+        order_keys.append(key)
+
+    for i, series_key in enumerate(series_keys):
+        item = metric.series[series_key]
+        key = f"v{i}"
+        source_fields.append(f"{_ident(item.column)} AS {key}")
+        if metric.point_operation == "direct":
+            expr = key
+        elif metric.point_operation == "sum":
+            expr = f"SUM({key})"
+        else:
+            expr = (
+                f"(SELECT u.value FROM unnest("
+                f"array_agg({key}) FILTER (WHERE {key} IS NOT NULL)"
+                f") AS u(value))"
+            )
+        output_fields.append(f"{expr} AS {_ident(item.label)}")
+
+    params: tuple[date | str, ...] = (axis_value,)
+    sql = (
+        f"WITH points AS (\n"
+        f"    SELECT {', '.join(source_fields)}\n"
+        f"    FROM {_table(dataset)}\n"
+        f"    WHERE {axis_column} = $1::text AND {time_column} IS NOT NULL\n"
+        f")\n"
+        f"SELECT {', '.join(output_fields)}\n"
+        f"FROM points"
+    )
+    if period is not None:
+        sql += "\nWHERE points.point_date BETWEEN $2::date AND $3::date"
+        params = (axis_value, period.start, period.end)
+
+    if metric.point_operation != "direct":
+        sql += "\nGROUP BY " + ", ".join(f"points.{key}" for key in group_keys)
+    sql += "\nORDER BY " + ", ".join(f"points.{key}" for key in order_keys)
+    return CompiledQuery(sql, params)
+
+
 def compile_metric(
     catalog: Catalog,
     metric_id: str,
-    period: Period,
+    period: Period | None,
     *,
-    shape: Literal["value", "dynamics", "ranking", "report_series", "latest_report"] | None = None,
+    shape: Literal[
+        "value", "dynamics", "ranking", "report_series", "latest_report",
+        "year_end_snapshot", "quarter_end_snapshot", "weekly_labeled_series", "monthly_labeled_series", "yearly_labeled_series",
+    ] | None = None,
     dimension_values: tuple[str, ...] = (),
     measure_key: str | None = None,
     filter_value: str | None = None,
     top_n: int | None = None,
     series_keys: tuple[str, ...] = (),    
 ) -> CompiledQuery:
-    if period.as_of or period.start > period.end:
-        raise UnsupportedQuery("Expected a calendar interval")
-
     metric = next((item for item in catalog.metrics if item.id == metric_id), None)
     if metric is None:
         raise UnsupportedQuery(f"Unknown metric: {metric_id!r}")
 
     dataset = catalog.datasets[metric.dataset]
+
+    if isinstance(metric, LabeledPeriodSeries):
+        grain = _LABELED_GRAINS.get(shape)
+        if (
+            grain is None
+            or dimension_values
+            or measure_key is not None
+            or filter_value is not None
+            or top_n is not None
+        ):
+            raise UnsupportedQuery("Expected a labeled report series")
+        return _labeled_period_series(dataset, metric, period, grain, series_keys)
+
+    if shape in _LABELED_GRAINS:
+        raise UnsupportedQuery("This metric has no labeled report axes")    
+
+    if isinstance(metric, CurrentCategoryValues):
+        if (
+            period is None
+            or not period.latest_loaded
+            or shape != "value"
+            or dimension_values
+            or measure_key is not None
+            or filter_value is not None
+            or top_n is not None
+            or series_keys
+        ):
+            raise UnsupportedQuery("Expected current category values")
+
+        category = metric.category
+        value = metric.value
+        sql = (
+            f"SELECT {_ident(category.column)} AS {_ident(category.label)}, "
+            f"{_ident(value.column)} AS {_ident(value.label)}\n"
+            f"FROM {_table(dataset)}"
+        )
+        return CompiledQuery(sql, ())    
+
+    if isinstance(metric, PeriodEndSnapshot):
+        if (
+            shape not in ("year_end_snapshot", "quarter_end_snapshot")
+            or dimension_values
+            or measure_key is not None
+            or filter_value is not None
+            or top_n is not None
+        ):
+            raise UnsupportedQuery("Expected snapshot series by year or quarter")
+        grain = "year" if shape == "year_end_snapshot" else "quarter"
+        return _period_end_snapshot(dataset, metric, period, grain, series_keys)
+
+    if shape in ("year_end_snapshot", "quarter_end_snapshot"):
+        raise UnsupportedQuery("This metric does not produce period-end snapshots")
+    if period is None or period.as_of or period.start > period.end:
+        raise UnsupportedQuery("Expected a calendar interval")
+
+    if isinstance(metric, LatestSnapshotShares):
+        if (
+            not period.latest_loaded
+            or shape != "value"
+            or dimension_values
+            or measure_key is not None
+            or filter_value is not None
+            or top_n is not None
+            or series_keys
+        ):
+            raise UnsupportedQuery("Expected shares of the latest loaded snapshot")
+
+        time_column = _ident(dataset.time_column)
+        amounts = [f"{_ident(item.column)}::numeric" for item in metric.columns]
+        total = " + ".join(amounts)
+        fields = [
+            f"ROUND(100 * {amount} / NULLIF(({total}), 0), 2) AS {_ident(item.label)}"
+            for item, amount in zip(metric.columns, amounts)
+        ]
+        sql = (
+            f"SELECT {', '.join(fields)}\n"
+            f"FROM (SELECT * FROM {_table(dataset)}\n"
+            f"      WHERE {time_column} IS NOT NULL\n"
+            f"      ORDER BY {time_column} DESC LIMIT 1) AS snapshot"
+        )
+        return CompiledQuery(sql, ())
+
+    if period.latest_loaded:
+        raise UnsupportedQuery("This metric requires a calendar interval")    
 
     if isinstance(metric, LatestEntityDistribution):
         if (

@@ -5,7 +5,21 @@ from pathlib import Path
 from ..config import SEMANTIC_MODE, WREN_PROJECT_DIR, MAX_ROWS
 from ..db import run_internal_query
 from ..logging_config import logger
-from .catalog import Catalog, CatalogError, MonthlyCount, NumericAggregate, load_catalogs, SelectableAggregate, ColumnDimensionAggregate, RankedSum, ReportSeries, LatestEntityDistribution
+from .catalog import (
+    Catalog,
+    CatalogError,
+    ColumnDimensionAggregate,
+    CurrentCategoryValues,
+    LatestEntityDistribution,
+    MonthlyCount,
+    NumericAggregate,
+    PeriodEndSnapshot,
+    RankedSum,
+    ReportSeries,
+    SelectableAggregate,
+    load_catalogs,
+    LabeledPeriodSeries,
+)
 from .compiler import compile_metric, CompiledQuery
 from .planner import plan_metric, MetricPlan
 
@@ -46,8 +60,10 @@ async def load_shadow_catalogs() -> dict[str, Catalog]:
                 continue
             available = {row["column_name"] for row in rows}
             for metric in metrics:
-                required = {dataset.time_column}
-                if isinstance(metric, MonthlyCount):
+                required = {dataset.time_column} if dataset.time_column is not None else set()
+                if isinstance(metric, CurrentCategoryValues):
+                    required.update((metric.category.column, metric.value.column))
+                elif isinstance(metric, MonthlyCount):
                     required.update(metric.filters)
                     required.update(item.column for item in metric.group_by)
                 elif isinstance(metric, NumericAggregate):
@@ -61,7 +77,13 @@ async def load_shadow_catalogs() -> dict[str, Catalog]:
                     required.add(metric.filter_column)
                     required.update(item.column for item in dimension.columns.values())
                 elif isinstance(metric, RankedSum):
-                    required.update((metric.group.column, metric.measure.column))  
+                    required.update((metric.group.column, metric.measure.column))
+                elif isinstance(metric, PeriodEndSnapshot):
+                    required.update(item.column for item in metric.series.values())
+                elif isinstance(metric, LabeledPeriodSeries):
+                    required.add(metric.axis_column)
+                    required.update(item.column for item in metric.dimensions)
+                    required.update(item.column for item in metric.series.values())                    
                 elif isinstance(metric, ReportSeries):
                     for item in metric.series.values():
                         required.add(item.column)

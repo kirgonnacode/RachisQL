@@ -1,4 +1,4 @@
-# --- RachisQL Версия: 0.9.0 ---
+# --- RachisQL Версия: 0.9.1 ---
 
 
 
@@ -51,7 +51,7 @@ async def lifespan(app: FastAPI):
     await close_pool()
 
 
-app = FastAPI(title="RachisQL", version="0.9.0", lifespan=lifespan)
+app = FastAPI(title="RachisQL", version="0.9.1", lifespan=lifespan)
 
 app.middleware("http")(trace_request)
 

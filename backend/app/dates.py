@@ -37,6 +37,7 @@ _RULES = {
     "this_year": r"(?:в\s+этом|за\s+(?:этот|текущий))\s+год(?:у)?",
     "rolling": r"(?:за\s+)?последни(?:е|х|й)\s+(?P<n>\d+)\s+месяц(?:а|ев)?",
     "today": r"(?:на\s+)?сегодня",
+    "latest_loaded": r"(?:на\s+текущий\s+момент|сейчас|на\s+данный\s+момент|на\s+последнюю\s+(?:отч[её]тную|доступную)\s+дату)",    
     "month": rf"(?:в|за)\s+(?P<m>{_MONTH}){_YEAR_SUFFIX}",
 }
 _PATTERNS = {
@@ -51,8 +52,11 @@ class Period:
     end: date
     as_of: bool = False
     rolling_months: bool = False
+    latest_loaded: bool = False    
 
     def prompt_hint(self) -> str:
+        if self.latest_loaded:
+            return "Используй срез с максимальной доступной отчётной датой."        
         if self.as_of:
             return (
                 f"На дату {self.end.isoformat()}: для состояния выбери последний "
@@ -60,6 +64,22 @@ class Period:
                 "используй календарный день вопроса."
             )
         return f"Период вопроса: с {self.start.isoformat()} по {self.end.isoformat()} включительно."
+
+
+def fits_report_grain(period: Period | None, grain: str) -> bool:
+    if grain not in ("week", "month", "year"):
+        return False
+    if period is None:
+        return True
+    if period.as_of or period.latest_loaded or period.start > period.end:
+        return False
+
+    start, end = period.start, period.end
+    if grain == "month":
+        return start.day == 1 and end.day == monthrange(end.year, end.month)[1]
+    if grain == "year":
+        return (start.month, start.day) == (1, 1) and (end.month, end.day) == (12, 31)
+    return True    
 
 
 def _bounds(kind: str, fields: dict, today: date) -> Period:
@@ -74,6 +94,8 @@ def _bounds(kind: str, fields: dict, today: date) -> Period:
     if kind == "calendar_day":
         day = date(year, _MONTHS[fields["m"]], int(fields["d"]))
         return Period(day, day)
+    if kind == "latest_loaded":
+        return Period(today, today, latest_loaded=True)    
     if kind == "today":
         return Period(today, today, as_of=True)
     if kind == "numeric":
@@ -104,9 +126,14 @@ def _bounds(kind: str, fields: dict, today: date) -> Period:
     return Period(date(year, first, 1), date(year, last, monthrange(year, last)[1]))
 
 
-def parse_period(question: str, today: date) -> Period | None:
+def parse_period(question: str, today: date, *, include_latest: bool = False) -> Period | None:
     text = _ACTIVITY_CODE.sub(" ", question.casefold())
-    matches = [(kind, match) for kind, pattern in _PATTERNS.items() for match in pattern.finditer(text)]
+    matches = [
+        (kind, match)
+        for kind, pattern in _PATTERNS.items()
+        if kind != "latest_loaded" or include_latest
+        for match in pattern.finditer(text)
+    ]
 
     ranges = [match for kind, match in matches if kind == "days"]
     matches = [(kind, match) for kind, match in matches
