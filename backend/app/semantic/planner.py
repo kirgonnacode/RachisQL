@@ -177,6 +177,41 @@ def _period_fields(period: Period | None) -> dict[str, str]:
     }
 
 
+async def _matches_requested_category(
+    question: str,
+    catalog: Catalog,
+    metric: CurrentCategoryValues,
+) -> bool:
+    labels = sorted({
+        item.category.label
+        for item in catalog.metrics
+        if isinstance(item, CurrentCategoryValues)
+    })
+    raw = await generate_structured(
+        system=(
+            "Определи, по какому признаку пользователь хочет разделить результат "
+            "на строки. Выбери одно измерение из списка по смыслу вопроса. "
+            "Если нужен один общий итог, нужного измерения нет среди вариантов "
+            "или выбор неоднозначен, верни null."
+        ),
+        prompt=json.dumps(
+            {"question": question, "dimensions": labels},
+            ensure_ascii=False,
+        ),
+        schema={
+            "type": "object",
+            "properties": {"dimension": {"enum": [*labels, None]}},
+            "required": ["dimension"],
+            "additionalProperties": False,
+        },
+    )
+    decision = json.loads(raw)
+    return (
+        isinstance(decision, dict)
+        and decision.get("dimension") == metric.category.label
+    )
+
+
 async def _verify_plan(
     question: str,
     today: date,
@@ -185,6 +220,9 @@ async def _verify_plan(
     plan: MetricPlan,
     resolved_filters: dict[str, str],
 ) -> bool:
+    if isinstance(metric, CurrentCategoryValues):
+        if not await _matches_requested_category(question, catalog, metric):
+            return False    
     card = _metric_card(metric, catalog)
     if isinstance(metric, SelectableAggregate):
         card.pop("measures")
