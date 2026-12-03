@@ -21,6 +21,7 @@ from .catalog import (
     PeriodEndSnapshot,
     CurrentCategoryValues,
     LabeledPeriodSeries,
+    SnapshotLookup,
 )
 from ..config import MAX_ROWS
 
@@ -421,6 +422,104 @@ def _labeled_period_series(
     return CompiledQuery(sql, params)
 
 
+@dataclass(frozen=True)
+class SnapshotSelection:
+    fields: tuple[str, ...]
+    filters: tuple[tuple[str, str], ...] = ()
+    ranking: Literal["leaders", "laggards"] | None = None
+
+
+def _snapshot_lookup(
+    dataset: Dataset,
+    metric: SnapshotLookup,
+    period: Period | None,
+    selection: SnapshotSelection,
+    top_n: int | None,
+) -> CompiledQuery:
+    if (
+        period is None
+        or period.as_of
+        or period.latest_loaded
+        or period.rolling_months
+        or period.start != date(period.start.year, 1, 1)
+        or period.end != date(period.start.year, 12, 31)
+    ):
+        raise UnsupportedQuery("Expected one calendar year")
+
+    axis = dataset.time_column
+    categories = [metric.entity, *metric.dimensions]
+    labels = {item.column: item.label for item in [*categories, metric.value]}
+    labels[axis] = metric.period_label
+
+    fields = selection.fields
+    if (
+        not fields
+        or len(fields) != len(set(fields))
+        or any(key not in labels for key in fields)
+        or metric.value.column not in fields
+    ):
+        raise UnsupportedQuery("Invalid snapshot projection")
+
+    table = _table(dataset)
+    stamp = _ident(axis)
+    latest = f"SELECT MAX({stamp}) FROM {table} WHERE {_in_period(stamp)}"
+    conditions = [f"{stamp} = ({latest})"]
+    params: list[date | str] = [period.start, period.end]
+
+    filterable = {item.column for item in categories}
+    fixed: set[str] = set()
+    for key, text in selection.filters:
+        if (
+            key not in filterable
+            or key in fixed
+            or not isinstance(text, str)
+            or not text.strip()
+        ):
+            raise UnsupportedQuery("Invalid snapshot filter")
+        fixed.add(key)
+        params.append(text)
+        conditions.append(f"{_ident(key)} = ${len(params)}::text")
+
+    value = _ident(metric.value.column)
+    entity = _ident(metric.entity.column)
+    order = [_ident(item.column) for item in categories]
+    limit = ""
+
+    if selection.ranking is not None or top_n is not None:
+        if (
+            selection.ranking not in ("leaders", "laggards")
+            or metric.lower_is_better is None
+            or type(top_n) is not int
+            or not 1 <= top_n <= MAX_ROWS
+            or metric.entity.column in fixed
+            or metric.entity.column not in fields
+            or any(item.column not in fixed for item in metric.dimensions)
+        ):
+            raise UnsupportedQuery("Expected a ranked list of comparable entities")
+
+        ascending = (selection.ranking == "leaders") == metric.lower_is_better
+        direction = "ASC" if ascending else "DESC"
+        conditions.extend([f"{value} IS NOT NULL", f"{entity} IS NOT NULL"])
+        order = [f"{value} {direction}", f"{entity} ASC"]
+        limit = f"\nLIMIT {top_n}"
+    elif metric.lower_is_better is not None and all(
+        item.column in fixed for item in metric.dimensions
+    ):
+        direction = "ASC" if metric.lower_is_better else "DESC"
+        order = [f"{value} {direction} NULLS LAST", entity]
+
+    projection = ", ".join(
+        f"{_ident(key)} AS {_ident(labels[key])}" for key in fields
+    )
+    sql = (
+        f"SELECT {projection}\n"
+        f"FROM {table}\n"
+        f"WHERE {' AND '.join(conditions)}\n"
+        f"ORDER BY {', '.join(order)}{limit}"
+    )
+    return CompiledQuery(sql, tuple(params))
+
+
 def compile_metric(
     catalog: Catalog,
     metric_id: str,
@@ -428,19 +527,36 @@ def compile_metric(
     *,
     shape: Literal[
         "value", "dynamics", "daily_series", "ranking", "report_series", "latest_report",
-        "year_end_snapshot", "quarter_end_snapshot", "weekly_labeled_series", "monthly_labeled_series", "yearly_labeled_series",
+        "year_end_snapshot", "quarter_end_snapshot", "weekly_labeled_series", "monthly_labeled_series", "yearly_labeled_series", "snapshot_lookup",
     ] | None = None,
     dimension_values: tuple[str, ...] = (),
     measure_key: str | None = None,
     filter_value: str | None = None,
     top_n: int | None = None,
-    series_keys: tuple[str, ...] = (),    
+    series_keys: tuple[str, ...] = (),
+    selection: SnapshotSelection | None = None,
 ) -> CompiledQuery:
     metric = next((item for item in catalog.metrics if item.id == metric_id), None)
     if metric is None:
         raise UnsupportedQuery(f"Unknown metric: {metric_id!r}")
 
     dataset = catalog.datasets[metric.dataset]
+
+    if isinstance(metric, SnapshotLookup):
+        if (
+            shape != "snapshot_lookup"
+            or selection is None
+            or dimension_values
+            or measure_key is not None
+            or filter_value is not None
+            or series_keys
+        ):
+            raise UnsupportedQuery("Expected a snapshot lookup selection")
+
+        return _snapshot_lookup(dataset, metric, period, selection, top_n)
+
+    if selection is not None or shape == "snapshot_lookup":
+        raise UnsupportedQuery("This metric does not support snapshot lookup")    
 
     if shape == "daily_series" and not (
         isinstance(metric, SelectableAggregate) and metric.daily_label is not None
@@ -553,7 +669,7 @@ def compile_metric(
     if isinstance(metric, ReportSeries):
         if shape not in ("report_series", "latest_report"):
             raise UnsupportedQuery("Expected a report series shape")
-        if top_n is not None or dimension_values or measure_key is not None or filter_value is not None:
+        if top_n is not None or dimension_values or measure_key is not None:
             raise UnsupportedQuery("Unexpected arguments for a report series")
         if not series_keys or len(set(series_keys)) != len(series_keys):
             raise UnsupportedQuery("Expected distinct series keys")
@@ -562,7 +678,16 @@ def compile_metric(
 
         time_column = _ident(dataset.time_column)
         fields = [f"{time_column}::date AS {_ident(metric.period_label)}"]
-        params = [period.start, period.end]
+        params: list[date | str] = [period.start, period.end]
+        where = _in_period(time_column)
+
+        if metric.exact_filter is not None:
+            if not isinstance(filter_value, str) or not filter_value.strip():
+                raise UnsupportedQuery("Expected an exact report filter")
+            params.append(filter_value)
+            where += f" AND {_ident(metric.exact_filter.column)} = ${len(params)}::text"
+        elif filter_value is not None:
+            raise UnsupportedQuery("This report series has no exact filter")
 
         for key in series_keys:
             item = metric.series[key]
@@ -579,7 +704,7 @@ def compile_metric(
         sql = (
             f"SELECT {', '.join(fields)}\n"
             f"FROM {_table(dataset)}\n"
-            f"WHERE {_in_period(time_column)}\n"
+            f"WHERE {where}\n"
             f"GROUP BY 1\n"
             f"ORDER BY 1 {order}"
         )

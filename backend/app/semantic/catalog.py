@@ -117,11 +117,17 @@ class RankedSum(MetricBase):
 
 class ReportSeriesColumn(Column):
     filters: dict[Text, str] = Field(default_factory=dict)
+    role: Literal["total", "part"] | None = None
 
+
+class ReportExactFilter(Column):
+    kind: Literal["hostname"]
+    
 
 class ReportSeries(MetricBase):
     calculation: Literal["report_series"]
     series: dict[Key, ReportSeriesColumn] = Field(min_length=1)
+    exact_filter: ReportExactFilter | None = None
 
 
 class LabeledPeriodSeries(MetricBase):
@@ -131,6 +137,15 @@ class LabeledPeriodSeries(MetricBase):
     dimensions: list[Column] = Field(default_factory=list)
     series: dict[Key, Column] = Field(min_length=1)
     point_operation: Literal["direct", "sum", "single_non_null"]
+
+
+class SnapshotLookup(MetricBase):
+    calculation: Literal["snapshot_lookup"]
+    entity: Column
+    dimensions: list[Column] = Field(default_factory=list)
+    value: Column
+    lower_is_better: bool | None = None
+    include_period: bool = True
 
 
 class LatestSnapshotShares(MetricBase):
@@ -151,7 +166,7 @@ class LatestEntityDistribution(MetricBase):
 
 
 Metric = Annotated[
-    MonthlyCount | LatestSnapshot | NumericAggregate | SelectableAggregate | ColumnDimensionAggregate | RankedSum | ReportSeries | LatestSnapshotShares | PeriodEndSnapshot | LabeledPeriodSeries | CurrentCategoryValues | LatestEntityDistribution, 
+    MonthlyCount | LatestSnapshot | NumericAggregate | SelectableAggregate | ColumnDimensionAggregate | RankedSum | ReportSeries | LatestSnapshotShares | PeriodEndSnapshot | LabeledPeriodSeries | CurrentCategoryValues | LatestEntityDistribution | SnapshotLookup, 
     Field(discriminator="calculation"),
 ]
 
@@ -247,6 +262,18 @@ class Catalog(Spec):
                 labels.extend(item.label for item in metric.series.values())                
             elif isinstance(metric, ReportSeries):
                 labels.extend(item.label for item in metric.series.values())
+                roles = [item.role for item in metric.series.values()]
+                if any(role is not None for role in roles):
+                    if None in roles or roles.count("total") != 1 or "part" not in roles:
+                        raise ValueError(
+                            f"{metric.id}: expected one total and a role for every breakdown series"
+                        )
+            elif isinstance(metric, SnapshotLookup):
+                columns = [metric.entity, *metric.dimensions, metric.value]
+                physical = [dataset.time_column, *(item.column for item in columns)]
+                if len(physical) != len(set(physical)):
+                    raise ValueError(f"{metric.id}: duplicate snapshot lookup column")
+                labels.extend(item.label for item in columns)                
             elif isinstance(metric, LatestSnapshotShares):
                 labels = [item.label for item in metric.columns]
                 physical = [item.column for item in metric.columns]

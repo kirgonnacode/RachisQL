@@ -20,8 +20,11 @@ from .catalog import (
     SelectableAggregate,
     CurrentCategoryValues,
     LabeledPeriodSeries,
+    SnapshotLookup,    
 )
 from .measure_search import shortlist
+from .compiler import SnapshotSelection
+from .snapshot_planner import plan_snapshot
 import re
 from ..config import MAX_ROWS
 
@@ -32,13 +35,14 @@ class MetricPlan:
     period: Period | None
     shape: Literal[
         "value", "dynamics", "daily_series", "ranking", "report_series", "latest_report",
-        "year_end_snapshot", "quarter_end_snapshot", "weekly_labeled_series", "monthly_labeled_series", "yearly_labeled_series",
+        "year_end_snapshot", "quarter_end_snapshot", "weekly_labeled_series", "monthly_labeled_series", "yearly_labeled_series", "snapshot_lookup",
     ]
     dimension_values: tuple[str, ...] = ()
     measure_key: str | None = None
     filter_value: str | None = None
     top_n: int | None = None
     series_keys: tuple[str, ...] = ()
+    selection: SnapshotSelection | None = None    
 
 
 _SYSTEM = """
@@ -110,10 +114,15 @@ def _metric_card(metric: Metric, catalog: Catalog, *, daily: bool = False) -> di
         card["shape"] = "ranking"
     elif isinstance(metric, ReportSeries):
         card["operation"] = "sum_by_report_date"
+        if metric.exact_filter is not None:
+            card["exact_filter"] = metric.exact_filter.label        
         card["series"] = {
             key: {"label": item.label, "filters": item.filters}
             for key, item in metric.series.items()
         }
+        for key, item in metric.series.items():
+            if item.role is not None:
+                card["series"][key]["role"] = item.role        
     elif isinstance(metric, LabeledPeriodSeries):
         operations = {
             "direct": "Прочитать готовые значения строки.",
@@ -147,7 +156,17 @@ def _metric_card(metric: Metric, catalog: Catalog, *, daily: bool = False) -> di
             card["snapshot"] = "Все строки на общую максимальную отчётную дату таблицы."
         card["category"] = metric.category.label
         card["value"] = metric.value.label
-        card["output"] = [metric.category.label, metric.value.label]        
+        card["output"] = [metric.category.label, metric.value.label]
+    elif isinstance(metric, SnapshotLookup):
+        card["operation"] = (
+            "Прочитать готовое значение на последнюю общую отчётную дату "
+            "таблицы внутри указанного календарного года. Фильтры применяются "
+            "после выбора даты."
+        )
+        card["entity"] = metric.entity.label
+        card["dimensions"] = [item.label for item in metric.dimensions]
+        card["value"] = metric.value.label
+        card["lower_is_better"] = metric.lower_is_better        
     elif isinstance(metric, LatestSnapshotShares):
         card["shape"] = "value"
         card["operation"] = (
@@ -223,6 +242,7 @@ async def _verify_plan(
     metric: Metric,
     plan: MetricPlan,
     resolved_filters: dict[str, str],
+    snapshot_evidence: list[dict[str, str]] | None = None,    
 ) -> bool:
     if isinstance(metric, CurrentCategoryValues):
         if not await _matches_requested_category(question, catalog, metric):
@@ -246,13 +266,42 @@ async def _verify_plan(
         **_period_fields(plan.period),
         "resolved_filters": resolved_filters,
     }
+    if isinstance(metric, SnapshotLookup):
+        selection = plan.selection
+        if selection is None:
+            return False
+
+        dataset = catalog.datasets[metric.dataset]
+        labels = {
+            item.column: item.label
+            for item in [metric.entity, *metric.dimensions, metric.value]
+        }
+        labels[dataset.time_column] = metric.period_label
+
+        payload["output"] = [labels[key] for key in selection.fields]
+        payload["snapshot_filters"] = snapshot_evidence or []
+        payload["ranking"] = selection.ranking
+        payload["top_n"] = plan.top_n
+        payload["filter_check"] = (
+            "Для каждого snapshot_filters проверь по исходному вопросу поле, "
+            "цитату и найденное значение. Допускай падежную форму и сокращение, "
+            "если смысл совпадает. Отклони план, если потерян фильтр, добавлено "
+            "другое условие или изменён объект. Для топа проверь направление "
+            "и запрошенное количество."
+        )    
     if isinstance(metric, RankedSum):
         payload["top_n"] = plan.top_n    
     if isinstance(metric, ColumnDimensionAggregate):
         payload["exact_filter"] = {
             "label": metric.filter_label,
             "value": plan.filter_value,
-        }    
+        }
+    if isinstance(metric, ReportSeries) and metric.exact_filter is not None:
+        payload["exact_filter"] = {
+            "label": metric.exact_filter.label,
+            "value": plan.filter_value,
+            "operation": "Точное равенство одному значению",
+        }        
     raw = await generate_structured(
         system=(
             "Проверь, полностью ли предложенный расчёт отвечает на исходный вопрос. "
@@ -373,7 +422,45 @@ async def _plan_time_series(
     return None
 
 
+_HOST_LABEL = r"[^\W_](?:[\w-]{0,61}[^\W_])?"
+_HOSTNAME = re.compile(
+    rf"(?:{_HOST_LABEL}\.)+(?:[^\W\d_]{{2,63}}|xn--[a-zA-Z0-9-]+)"
+)
+
+
+def _report_filter_scope(
+    question: str,
+    catalog: Catalog,
+) -> tuple[list[Metric], str | None]:
+    filtered = [
+        metric
+        for metric in catalog.metrics
+        if isinstance(metric, ReportSeries) and metric.exact_filter is not None
+    ]
+    if not filtered:
+        return catalog.metrics, None
+
+    values = set()
+    for token in re.findall(r"""[^\s,;«»"'()]+""", question):
+        token = token.rstrip(".!?")
+        if "://" in token:
+            return [], None
+        if _HOSTNAME.search(token):
+            if "_" in token or len(token) > 253 or not _HOSTNAME.fullmatch(token):
+                return [], None
+            values.add(token)
+
+    if len(values) == 1:
+        return filtered, values.pop()
+    if values:
+        return [], None
+    return [metric for metric in catalog.metrics if metric not in filtered], None
+
+
 async def plan_metric(question: str, catalog: Catalog, *, today: date) -> MetricPlan | None:
+    eligible, report_filter = _report_filter_scope(question, catalog)
+    if not eligible:
+        return None    
     period = parse_period(question, today, include_latest=True)
 
     text = question.casefold()
@@ -385,6 +472,34 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
         "day": r"\b(?:по\s+дням|по\s+суткам|ежедневно|посуточно|за\s+каждый\s+день)\b",        
     }
     grains = [key for key, pattern in grain_patterns.items() if re.search(pattern, text)]
+
+    snapshot_metrics = [
+        metric for metric in eligible if isinstance(metric, SnapshotLookup)
+    ]
+    if (
+        snapshot_metrics
+        and not grains
+        and period is not None
+        and not period.as_of
+        and not period.latest_loaded
+        and not period.rolling_months
+        and period.start == date(period.start.year, 1, 1)
+        and period.end == date(period.start.year, 12, 31)
+    ):
+        decision = await plan_snapshot(question, period, catalog, snapshot_metrics)
+        if decision is not None:
+            plan = MetricPlan(
+                metric_id=decision.metric.id,
+                period=period,
+                shape="snapshot_lookup",
+                selection=decision.selection,
+                top_n=decision.top_n,
+            )
+            if await _verify_plan(
+                question, today, catalog, decision.metric, plan, {},
+                snapshot_evidence=decision.evidence,
+            ):
+                return plan
 
     daily = "day" in grains
     if daily and (len(grains) != 1 or period is None or period.as_of or period.latest_loaded):
@@ -412,7 +527,7 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
             }
             time_metrics = []
             shapes = {}
-            for metric in catalog.metrics:
+            for metric in eligible:
                 if isinstance(metric, LabeledPeriodSeries):
                     if grain not in metric.axes or not fits_report_grain(period, grain):
                         continue
@@ -442,13 +557,13 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
     candidates: dict[str, Metric] = {}
     allowed_measures: dict[str, dict[str, str]] = {}
 
-    for metric in catalog.metrics:
+    for metric in eligible:
         if daily and not (
             isinstance(metric, SelectableAggregate) and metric.daily_label is not None
         ):
             continue        
-        if isinstance(metric, (PeriodEndSnapshot, LabeledPeriodSeries)):
-            continue      
+        if isinstance(metric, (PeriodEndSnapshot, LabeledPeriodSeries, SnapshotLookup)):
+            continue   
         if isinstance(metric, (LatestSnapshotShares, CurrentCategoryValues)) != period.latest_loaded:
             continue
         if (
@@ -567,15 +682,37 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
             "\nreport_series суммирует выбранные показатели отдельно на каждую "
             "дату готового отчёта. Для динамики выбирай shape=report_series. "
             "Для одного отчёта за указанную неделю либо последнего отчёта "
-            "внутри периода выбирай latest_report. Перечисли в series_keys "
-            "все и только запрошенные серии. Для структуры по уровням выбирай "
-            "уровни без общей суммы. Для остальных типов и unsupported передавай []. "
+            "внутри периода выбирай latest_report. Для метрики без ролей перечисли "
+            "в series_keys все и только запрошенные серии. Для остальных типов "
+            "и unsupported передавай series_keys=[]. "
             "Единый итог за несколько отчётных недель требует другого расчёта."
             "\nПоле series_keys зависит от типа выбранной метрики. "
             "Для latest_entity_distribution категории берутся из данных, "
             "поэтому передавай series_keys=[]. Именованные серии из карточки "
             "другой метрики сюда не переносятся."            
         )
+        if any(
+            isinstance(candidate, ReportSeries)
+            and any(item.role is not None for item in candidate.series.values())
+            for candidate in candidates.values()
+        ):
+            schema["properties"]["series_mode"] = {
+                "enum": ["total", "breakdown", "total_and_breakdown", "named", None]
+            }
+            schema["required"].append("series_mode")
+            system += (
+                "\nДля выбранной report_series с ролями укажи series_mode. "
+                "Только общее количество — total. Структура или распределение "
+                "по всем уровням — breakdown. Общий итог вместе со всеми "
+                "уровнями — total_and_breakdown. Для этих трёх режимов "
+                "передавай series_keys=[]: состав колонок задаёт каталог. "
+                "Если пользователь явно назвал конкретные серии, выбери named "
+                "и перечисли только их ключи в порядке вопроса. "
+                "Например, один указанный уровень — это named. "
+                "Если нужны проценты, а метрика возвращает только количества, "
+                "выбери unsupported. Для метрик без ролей и unsupported "
+                "передавай series_mode=null."
+            )        
     if daily:
         schema["properties"]["shape"]["enum"] = ["daily_series", "unsupported"]
         system += (
@@ -620,15 +757,38 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
     if not isinstance(raw_series, list) or any(not isinstance(key, str) for key in raw_series):
         raise ValueError("Invalid report series keys")
 
+    mode = result.get("series_mode")
+
     if isinstance(metric, ReportSeries):
-        if shape not in ("report_series", "latest_report") or not raw_series:
+        if shape not in ("report_series", "latest_report"):
             return None
-        if len(set(raw_series)) != len(raw_series):
+
+        has_roles = any(item.role is not None for item in metric.series.values())
+        if has_roles:
+            if mode == "named":
+                if not raw_series:
+                    return None
+            elif mode in ("total", "breakdown", "total_and_breakdown"):
+                wanted = {
+                    "total": {"total"},
+                    "breakdown": {"part"},
+                    "total_and_breakdown": {"total", "part"},
+                }[mode]
+                raw_series = [
+                    key for key, item in metric.series.items()
+                    if item.role in wanted
+                ]
+            else:
+                return None
+        elif mode is not None:
+            return None
+
+        if not raw_series or len(set(raw_series)) != len(raw_series):
             return None
         if any(key not in metric.series for key in raw_series):
             return None
-    elif raw_series or shape in ("report_series", "latest_report"):
-        return None    
+    elif raw_series or mode is not None or shape in ("report_series", "latest_report"):
+        return None
     top_n = result.get("top_n")
     if isinstance(metric, RankedSum):
         if shape != "ranking" or type(top_n) is not int or not 1 <= top_n <= MAX_ROWS:
@@ -693,7 +853,7 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
         shape=shape,
         dimension_values=dimension_values,
         measure_key=measure_key,
-        filter_value=filter_value,
+        filter_value=report_filter if report_filter is not None else filter_value,
         top_n=top_n,
         series_keys=tuple(raw_series),        
     )

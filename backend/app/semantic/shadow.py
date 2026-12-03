@@ -19,6 +19,7 @@ from .catalog import (
     SelectableAggregate,
     load_catalogs,
     LabeledPeriodSeries,
+    SnapshotLookup,    
 )
 from .compiler import compile_metric, CompiledQuery
 from .planner import plan_metric, MetricPlan
@@ -78,6 +79,9 @@ async def load_shadow_catalogs() -> dict[str, Catalog]:
                     required.update(item.column for item in dimension.columns.values())
                 elif isinstance(metric, RankedSum):
                     required.update((metric.group.column, metric.measure.column))
+                elif isinstance(metric, SnapshotLookup):
+                    required.update((metric.entity.column, metric.value.column))
+                    required.update(item.column for item in metric.dimensions)                    
                 elif isinstance(metric, PeriodEndSnapshot):
                     required.update(item.column for item in metric.series.values())
                 elif isinstance(metric, LabeledPeriodSeries):
@@ -85,6 +89,8 @@ async def load_shadow_catalogs() -> dict[str, Catalog]:
                     required.update(item.column for item in metric.dimensions)
                     required.update(item.column for item in metric.series.values())                    
                 elif isinstance(metric, ReportSeries):
+                    if metric.exact_filter is not None:
+                        required.add(metric.exact_filter.column)
                     for item in metric.series.values():
                         required.add(item.column)
                         required.update(item.filters)
@@ -122,7 +128,8 @@ async def execute_metric(
         measure_key=plan.measure_key,
         filter_value=plan.filter_value,
         top_n=plan.top_n,
-        series_keys=plan.series_keys,        
+        series_keys=plan.series_keys,
+        selection=plan.selection,
     )
     if plan.top_n is None and plan.shape != "latest_report":
         query = CompiledQuery(
