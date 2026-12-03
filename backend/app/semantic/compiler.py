@@ -460,12 +460,19 @@ def compile_metric(
 
         category = metric.category
         value = metric.value
+        table = _table(dataset)
         sql = (
             f"SELECT {_ident(category.column)} AS {_ident(category.label)}, "
             f"{_ident(value.column)} AS {_ident(value.label)}\n"
-            f"FROM {_table(dataset)}"
+            f"FROM {table}"
         )
-        return CompiledQuery(sql, ())    
+        if dataset.time_column is not None:
+            time_column = _ident(dataset.time_column)
+            sql += (
+                f"\nWHERE {time_column} = (SELECT MAX({time_column}) FROM {table})"
+                f"\nORDER BY {_ident(category.column)} ASC"
+            )
+        return CompiledQuery(sql, ())   
 
     if isinstance(metric, PeriodEndSnapshot):
         if (

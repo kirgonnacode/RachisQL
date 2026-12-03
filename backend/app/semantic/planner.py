@@ -134,9 +134,13 @@ def _metric_card(metric: Metric, catalog: Catalog) -> dict:
     elif isinstance(metric, CurrentCategoryValues):
         card["shape"] = "value"
         card["operation"] = (
-            "Вернуть готовое значение для каждой категории текущего состояния. "
-            "Одна строка результата соответствует одной строке источника."
+            f"Одна строка ответа соответствует категории «{metric.category.label}» "
+            f"и содержит показатель «{metric.value.label}». "
+            "Выбирай расчёт, только если вопрос требует разбивку именно "
+            "по этой категории. Совпадения одного показателя недостаточно."
         )
+        if catalog.datasets[metric.dataset].time_column is not None:
+            card["snapshot"] = "Все строки на общую максимальную отчётную дату таблицы."
         card["category"] = metric.category.label
         card["value"] = metric.value.label
         card["output"] = [metric.category.label, metric.value.label]        

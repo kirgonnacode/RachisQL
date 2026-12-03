@@ -173,8 +173,6 @@ class Catalog(Spec):
                 raise ValueError(f"{metric.id}: unknown dataset {metric.dataset}")
             dataset = self.datasets[metric.dataset]
             if isinstance(metric, CurrentCategoryValues):
-                if dataset.time_column is not None:
-                    raise ValueError(f"{metric.id}: expected a dataset without a time column")
                 if metric.category.column == metric.value.column:
                     raise ValueError(f"{metric.id}: category and value use the same column")
                 labels = [metric.category.label, metric.value.label]
