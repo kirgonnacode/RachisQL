@@ -31,7 +31,7 @@ class MetricPlan:
     metric_id: str
     period: Period | None
     shape: Literal[
-        "value", "dynamics", "ranking", "report_series", "latest_report",
+        "value", "dynamics", "daily_series", "ranking", "report_series", "latest_report",
         "year_end_snapshot", "quarter_end_snapshot", "weekly_labeled_series", "monthly_labeled_series", "yearly_labeled_series",
     ]
     dimension_values: tuple[str, ...] = ()
@@ -74,7 +74,7 @@ _NUMERIC_RULES = """
 """.strip()
 
 
-def _metric_card(metric: Metric, catalog: Catalog) -> dict:
+def _metric_card(metric: Metric, catalog: Catalog, *, daily: bool = False) -> dict:
     card = metric.model_dump(include={"id", "name", "description", "synonyms", "calculation"})
     if isinstance(metric, MonthlyCount):
         card["granularity"] = "По календарным месяцам"
@@ -82,8 +82,12 @@ def _metric_card(metric: Metric, catalog: Catalog) -> dict:
         card["group_by"] = [item.label for item in metric.group_by]
         card["output"] = [metric.period_label, *card["group_by"], metric.value_label]
     elif isinstance(metric, (NumericAggregate, SelectableAggregate)):
-        card["granularity"] = "Для dynamics — по календарным месяцам"
-        card["operation"] = metric.operation
+        if daily:
+            card["granularity"] = "Одна точка на календарный день для каждого выбранного региона или значения измерения."
+            card["operation"] = "Прочитать готовое дневное значение выбранного показателя."
+        else:
+            card["granularity"] = "Для dynamics — по календарным месяцам"
+            card["operation"] = metric.operation
         card["dimension"] = catalog.dimensions[metric.dimension].label
         if isinstance(metric, SelectableAggregate):
             card["measures"] = {
@@ -223,7 +227,7 @@ async def _verify_plan(
     if isinstance(metric, CurrentCategoryValues):
         if not await _matches_requested_category(question, catalog, metric):
             return False    
-    card = _metric_card(metric, catalog)
+    card = _metric_card(metric, catalog, daily=plan.shape == "daily_series")
     if isinstance(metric, SelectableAggregate):
         card.pop("measures")
         option = metric.measures[plan.measure_key]
@@ -378,10 +382,15 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
         "month": r"\b(?:по\s+месяцам|помесячно|ежемесячно)\b",
         "quarter": r"\b(?:по\s+кварталам|поквартально|ежеквартально)\b",
         "year": r"\b(?:по\s+годам|ежегодно)\b",
+        "day": r"\b(?:по\s+дням|по\s+суткам|ежедневно|посуточно|за\s+каждый\s+день)\b",        
     }
     grains = [key for key, pattern in grain_patterns.items() if re.search(pattern, text)]
 
-    if len(grains) == 1 and (period is None or not (period.as_of or period.latest_loaded)):
+    daily = "day" in grains
+    if daily and (len(grains) != 1 or period is None or period.as_of or period.latest_loaded):
+        return None    
+
+    if not daily and len(grains) == 1 and (period is None or not (period.as_of or period.latest_loaded)):
         grain = grains[0]
         time_limit = re.search(
             r"\b(?:19\d{2}|20\d{2}|после|до|начиная|раньше|позже|"
@@ -434,17 +443,22 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
     allowed_measures: dict[str, dict[str, str]] = {}
 
     for metric in catalog.metrics:
+        if daily and not (
+            isinstance(metric, SelectableAggregate) and metric.daily_label is not None
+        ):
+            continue        
         if isinstance(metric, (PeriodEndSnapshot, LabeledPeriodSeries)):
             continue      
         if isinstance(metric, (LatestSnapshotShares, CurrentCategoryValues)) != period.latest_loaded:
             continue
         if (
             not period.latest_loaded
+            and not daily
             and not full_months
             and not isinstance(metric, (ReportSeries, LatestEntityDistribution))
         ):
             continue
-        card = _metric_card(metric, catalog)
+        card = _metric_card(metric, catalog, daily=daily)
         if isinstance(metric, SelectableAggregate):
             measures = shortlist(question, card["measures"])
             if not measures:
@@ -561,7 +575,15 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
             "Для latest_entity_distribution категории берутся из данных, "
             "поэтому передавай series_keys=[]. Именованные серии из карточки "
             "другой метрики сюда не переносятся."            
-        )                
+        )
+    if daily:
+        schema["properties"]["shape"]["enum"] = ["daily_series", "unsupported"]
+        system += (
+            "\nДля этого запроса нужна детализация по календарным дням. "
+            "Выбирай daily_series для готового дневного показателя. "
+            "Укажи запрошенные значения измерения и ключ показателя. "
+            "Если показатель или фильтры не подходят, верни unsupported."
+        )        
     prompt = json.dumps(
         {
             "module": catalog.module,

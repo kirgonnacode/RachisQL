@@ -166,7 +166,7 @@ def _numeric_aggregate(
     measure: Column,
     dimension: DictionaryDimension,
     period: Period,
-    shape: Literal["value", "dynamics"],
+    shape: Literal["value", "dynamics", "daily_series"],
     dimension_values: tuple[str, ...],
 ) -> CompiledQuery:
     values = tuple(dict.fromkeys(dimension_values))
@@ -185,17 +185,27 @@ def _numeric_aggregate(
     operation = {"sum": "SUM", "avg": "AVG"}[metric.operation]
     aggregate = f"{operation}({measure_column})"
 
+    axis_label = metric.period_label
+    if shape == "daily_series":
+        if not isinstance(metric, SelectableAggregate) or metric.daily_label is None:
+            raise UnsupportedQuery("Expected a configured daily axis")
+        axis_label = metric.daily_label
+        aggregate = measure_column if len(values) == 1 else f"MAX({measure_column})"    
+
     fields: list[str] = []
     if shape == "dynamics":
         month = f"date_trunc('month', {time_column})::date"
         fields.append(f"{month} AS {_ident(metric.period_label)}")
+
+    elif shape == "daily_series":
+        fields.append(f"{time_column}::date AS {_ident(axis_label)}")        
 
     placeholders = [f"${i}::text" for i in range(3, 3 + len(values))]
     if len(values) == 1:
         fields.append(f"{aggregate} AS {_ident(measure.label)}")
     else:
         labels = [dimension.display_labels.get(value, value) for value in values]
-        if len({metric.period_label, *labels}) != len(labels) + 1:
+        if len({axis_label, *labels}) != len(labels) + 1:
             raise UnsupportedQuery("Duplicate output label in comparison")
 
         for label, placeholder in zip(labels, placeholders):
@@ -210,8 +220,10 @@ def _numeric_aggregate(
         f"WHERE {_in_period(time_column)}\n"
         f"  AND {dimension_column} IN ({', '.join(placeholders)})"
     )
-    if shape == "dynamics":
-        sql += "\nGROUP BY 1\nORDER BY 1"
+    if shape == "dynamics" or (shape == "daily_series" and len(values) > 1):
+        sql += "\nGROUP BY 1"
+    if shape in ("dynamics", "daily_series"):
+        sql += "\nORDER BY 1"
 
     return CompiledQuery(sql, (period.start, period.end, *values))
 
@@ -415,7 +427,7 @@ def compile_metric(
     period: Period | None,
     *,
     shape: Literal[
-        "value", "dynamics", "ranking", "report_series", "latest_report",
+        "value", "dynamics", "daily_series", "ranking", "report_series", "latest_report",
         "year_end_snapshot", "quarter_end_snapshot", "weekly_labeled_series", "monthly_labeled_series", "yearly_labeled_series",
     ] | None = None,
     dimension_values: tuple[str, ...] = (),
@@ -429,6 +441,11 @@ def compile_metric(
         raise UnsupportedQuery(f"Unknown metric: {metric_id!r}")
 
     dataset = catalog.datasets[metric.dataset]
+
+    if shape == "daily_series" and not (
+        isinstance(metric, SelectableAggregate) and metric.daily_label is not None
+    ):
+        raise UnsupportedQuery("This metric has no daily series")    
 
     if isinstance(metric, LabeledPeriodSeries):
         grain = _LABELED_GRAINS.get(shape)
@@ -615,7 +632,7 @@ def compile_metric(
         raise UnsupportedQuery("This metric does not accept an exact filter value")    
 
     if isinstance(metric, (NumericAggregate, SelectableAggregate)):
-        if shape not in ("value", "dynamics"):
+        if shape not in ("value", "dynamics", "daily_series"):
             raise UnsupportedQuery("Expected a result shape for a numeric aggregate")
 
         if isinstance(metric, SelectableAggregate):

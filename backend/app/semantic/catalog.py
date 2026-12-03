@@ -97,6 +97,7 @@ class SelectableAggregate(MetricBase):
     operation: Literal["sum", "avg"]
     dimension: Key
     measures: dict[Key, MeasureOption] = Field(min_length=1)
+    daily_label: Text | None = None    
 
 
 class ColumnDimensionAggregate(MetricBase):
@@ -187,8 +188,9 @@ class Catalog(Spec):
             elif isinstance(metric, (NumericAggregate, SelectableAggregate)):
                 if metric.dimension not in self.dimensions:
                     raise ValueError(f"{metric.id}: unknown dimension {metric.dimension}")
-
                 labels.append(self.dimensions[metric.dimension].label)
+                if isinstance(metric, SelectableAggregate) and metric.daily_label is not None:
+                    labels.append(metric.daily_label)                
                 measures = (
                     [metric.measure]
                     if isinstance(metric, NumericAggregate)
