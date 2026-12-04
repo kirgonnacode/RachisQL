@@ -289,6 +289,12 @@ async def _verify_plan(
 
         payload["output"] = [labels[key] for key in selection.fields]
         payload["snapshot_filters"] = snapshot_evidence or []
+        fixed_columns = {column for column, _ in selection.filters}
+        payload["row_grain_after_filters"] = [
+            field.label
+            for field in [metric.entity, *metric.dimensions]
+            if field.column not in fixed_columns
+        ]        
         payload["ranking"] = selection.ranking
         payload["top_n"] = plan.top_n
         payload["filter_check"] = (
@@ -296,7 +302,11 @@ async def _verify_plan(
             "цитату и найденное значение. Допускай падежную форму и сокращение, "
             "если смысл совпадает. Отклони план, если потерян фильтр, добавлено "
             "другое условие или изменён объект. Для топа проверь направление "
-            "и запрошенное количество."
+            "и запрошенное количество. row_grain_after_filters показывает, "
+            "по каким полям могут различаться строки после точных фильтров. "
+            "Сверь эти поля с нужной детализацией ответа. Отклони план, если "
+            "он добавляет незапрошенную разбивку или фиксирует поле, "
+            "по которому пользователь запросил разные значения."
         )    
     if isinstance(metric, RankedSum):
         payload["top_n"] = plan.top_n    
@@ -468,6 +478,57 @@ def _report_filter_scope(
     if values:
         return [], None
     return [metric for metric in catalog.metrics if metric not in filtered], None
+
+
+def _valid_report_keys(metric: ReportSeries, keys: object) -> bool:
+    return (
+        isinstance(keys, list)
+        and bool(keys)
+        and all(isinstance(key, str) and key in metric.series for key in keys)
+        and len(keys) == len(set(keys))
+    )
+
+
+async def _clarify_report_keys(question: str, metric: ReportSeries) -> list[str]:
+    series = {
+        key: {"label": item.label, "role": item.role, "filters": item.filters}
+        for key, item in metric.series.items()
+    }
+    raw = await generate_structured(
+        system=(
+            "Выбери серии одной отчётной метрики для исходного вопроса. "
+            "Верни ключи всех и только запрошенных серий. Если названы конкретные "
+            "категории, сохрани их порядок в вопросе. Для разбивки по всем "
+            "категориям сохрани порядок карточки и включи только составляющие. "
+            "Общий итог добавляй только по явному запросу. Если набор серий "
+            "не позволяет точно ответить на вопрос, верни пустой список."
+        ),
+        prompt=json.dumps(
+            {
+                "question": question,
+                "metric": metric.name,
+                "description": metric.description,
+                "series": series,
+            },
+            ensure_ascii=False,
+        ),
+        schema={
+            "type": "object",
+            "properties": {
+                "series_keys": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(series)},
+                },
+            },
+            "required": ["series_keys"],
+            "additionalProperties": False,
+        },
+    )
+    answer = json.loads(raw)
+    if not isinstance(answer, dict) or set(answer) != {"series_keys"}:
+        return []
+    keys = answer["series_keys"]
+    return keys if _valid_report_keys(metric, keys) else []
 
 
 async def plan_metric(question: str, catalog: Catalog, *, today: date) -> MetricPlan | None:
@@ -774,11 +835,9 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
 
     metric = candidates[metric_id]
     if isinstance(metric, (LatestSnapshotShares, CurrentCategoryValues)) and shape != "value":
-        return None    
+        return None 
+       
     raw_series = result.get("series_keys", [])
-    if not isinstance(raw_series, list) or any(not isinstance(key, str) for key in raw_series):
-        raise ValueError("Invalid report series keys")
-
     mode = result.get("series_mode")
 
     if isinstance(metric, ReportSeries):
@@ -786,31 +845,38 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
             return None
 
         has_roles = any(item.role is not None for item in metric.series.values())
-        if has_roles:
-            if mode == "named":
-                if not raw_series:
-                    return None
-            elif mode in ("total", "breakdown", "total_and_breakdown"):
-                wanted = {
-                    "total": {"total"},
-                    "breakdown": {"part"},
-                    "total_and_breakdown": {"total", "part"},
-                }[mode]
+        role_modes = {
+            "total": ("total",),
+            "breakdown": ("part",),
+            "total_and_breakdown": ("total", "part"),
+        }
+
+        if has_roles and isinstance(mode, str) and mode in role_modes:
+            roles = role_modes[mode]
+            if raw_series == [] and all(
+                any(item.role == role for item in metric.series.values())
+                for role in roles
+            ):
                 raw_series = [
                     key for key, item in metric.series.items()
-                    if item.role in wanted
+                    if item.role in roles
                 ]
             else:
-                return None
-        elif mode not in (None, "named"):
-            return None
+                raw_series = []
+        elif mode != "named" and (has_roles or mode is not None):
+            raw_series = []
 
-        if not raw_series or len(set(raw_series)) != len(raw_series):
+        if not _valid_report_keys(metric, raw_series):
+            raw_series = await _clarify_report_keys(question, metric)
+            if not raw_series:
+                return None
+    else:
+        if not isinstance(raw_series, list) or any(
+            not isinstance(key, str) for key in raw_series
+        ):
+            raise ValueError("Invalid report series keys")
+        if raw_series or mode is not None or shape in ("report_series", "latest_report"):
             return None
-        if any(key not in metric.series for key in raw_series):
-            return None
-    elif raw_series or mode is not None or shape in ("report_series", "latest_report"):
-        return None
     top_n = result.get("top_n")
     if isinstance(metric, RankedSum):
         if shape != "ranking" or type(top_n) is not int or not 1 <= top_n <= MAX_ROWS:
