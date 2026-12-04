@@ -266,6 +266,15 @@ async def _verify_plan(
         **_period_fields(plan.period),
         "resolved_filters": resolved_filters,
     }
+    if isinstance(metric, ReportSeries):
+        payload["report_output"] = {
+            "rows": (
+                "Одна строка за последнюю отчётную дату внутри выбранного периода."
+                if plan.shape == "latest_report"
+                else "Одна строка на каждую отчётную дату внутри выбранного периода."
+            ),
+            "values": [metric.series[key].label for key in plan.series_keys],
+        }    
     if isinstance(metric, SnapshotLookup):
         selection = plan.selection
         if selection is None:
@@ -324,6 +333,10 @@ async def _verify_plan(
             "Для запроса графика проверь, что расчёт даёт нужную временную ось, "
             "показатель и все запрошенные ряды. Отрисовку выполняет следующий этап. "
             "Если не учтён запрошенный фильтр или выбран другой показатель, отклони план."
+            "\nДля report_output сравни с вопросом число запрошенных отчётов "
+            "и состав показателей. Выбранная именная серия сама может задавать "
+            "запрошенную категорию. Для структуры по категориям общий итог "
+            "является дополнительной серией и требует отдельного запроса."            
         ),
         prompt=json.dumps(payload, ensure_ascii=False),
         schema={
@@ -681,9 +694,12 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
         system += (
             "\nreport_series суммирует выбранные показатели отдельно на каждую "
             "дату готового отчёта. Для динамики выбирай shape=report_series. "
-            "Для одного отчёта за указанную неделю либо последнего отчёта "
-            "внутри периода выбирай latest_report. Для метрики без ролей перечисли "
-            "в series_keys все и только запрошенные серии. Для остальных типов "
+            "Если спрашивают, сколько за одну указанную отчётную неделю, "
+            "выбери latest_report: нужен один отчёт внутри заданных дат. "
+            "Для последнего отчёта за период также выбирай latest_report. "
+            "Если нужны точки по нескольким неделям, выбери report_series. "
+            "Для метрики без ролей перечисли в series_keys все и только "
+            "запрошенные серии. Для остальных типов "
             "и unsupported передавай series_keys=[]. "
             "Единый итог за несколько отчётных недель требует другого расчёта."
             "\nПоле series_keys зависит от типа выбранной метрики. "
@@ -702,16 +718,22 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
             schema["required"].append("series_mode")
             system += (
                 "\nДля выбранной report_series с ролями укажи series_mode. "
-                "Только общее количество — total. Структура или распределение "
-                "по всем уровням — breakdown. Общий итог вместе со всеми "
-                "уровнями — total_and_breakdown. Для этих трёх режимов "
+                "Для общего количества выбери total. Для структуры или "
+                "распределения по всем категориям выбери breakdown. "
+                "Этот режим выводит все составляющие. Выбирай total_and_breakdown "
+                "только если пользователь отдельно попросил показать также общий "
+                "итог. Для этих трёх режимов "
                 "передавай series_keys=[]: состав колонок задаёт каталог. "
                 "Если пользователь явно назвал конкретные серии, выбери named "
                 "и перечисли только их ключи в порядке вопроса. "
                 "Например, один указанный уровень — это named. "
                 "Если нужны проценты, а метрика возвращает только количества, "
-                "выбери unsupported. Для метрик без ролей и unsupported "
-                "передавай series_mode=null."
+                "выбери unsupported. Для report_series без ролей перечисли "
+                "в series_keys ключи запрошенных серий из выбранной карточки. "
+                "Если в вопросе названы две категории, перечисли оба ключа. "
+                "При наличии поля series_mode для такого выбора укажи named. "
+                "Для остальных типов метрик и unsupported укажи series_mode=null, "
+                "если это поле присутствует в схеме."
             )        
     if daily:
         schema["properties"]["shape"]["enum"] = ["daily_series", "unsupported"]
@@ -780,7 +802,7 @@ async def plan_metric(question: str, catalog: Catalog, *, today: date) -> Metric
                 ]
             else:
                 return None
-        elif mode is not None:
+        elif mode not in (None, "named"):
             return None
 
         if not raw_series or len(set(raw_series)) != len(raw_series):
